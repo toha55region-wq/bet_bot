@@ -1,1136 +1,1121 @@
-import asyncio
-from datetime import datetime, timedelta, timezone
-import html
 import os
 import re
+import html
+import asyncio
+import logging
 import sqlite3
-import urllib.parse
 import xml.etree.ElementTree as ET
-from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import Command
-from aiogram.types import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    KeyboardButton,
-    LabeledPrice,
-    PreCheckoutQuery,
-    ReplyKeyboardMarkup,
-)
+from collections import Counter
+from datetime import datetime, timedelta, timezone, date
+from urllib.parse import quote, urlparse, unquote
+
+import httpx
 from dotenv import load_dotenv
 from groq import Groq
-import httpx
-from tavily import TavilyClient
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    Message, CallbackQuery, PreCheckoutQuery, LabeledPrice,
+    ReplyKeyboardMarkup, KeyboardButton,
+    InlineKeyboardMarkup, InlineKeyboardButton,
+)
+
+try:
+    from tavily import TavilyClient
+except Exception:
+    TavilyClient = None
 
 load_dotenv()
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("bot")
 
-bot = Bot(token=(os.getenv("BOT_TOKEN") or "").strip())
+BOT_VERSION = "2026-11-27-r3"
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+
+groq_client = Groq(api_key=GROQ_API_KEY, http_client=httpx.Client())
+tavily = None
+if TavilyClient and TAVILY_API_KEY:
+    try:
+        tavily = TavilyClient(api_key=TAVILY_API_KEY)
+    except Exception as e:
+        log.warning("Tavily init: %s", e)
+
+bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
-tavily_key = (os.getenv("TAVILY_API_KEY") or "").strip()
-tavily_client = TavilyClient(api_key=tavily_key) if tavily_key else None
-
-groq_client = Groq(
-    api_key=(os.getenv("GROQ_API_KEY") or "").strip(),
-    http_client=httpx.Client(),
-)
-
-user_sports = {}
-
-# ================= БАЗА ДАННЫХ БАЛАНСОВ =================
-db_conn = sqlite3.connect("bot_database.db")
-db_cur = db_conn.cursor()
-db_cur.execute(
-    "CREATE TABLE IF NOT EXISTS users ("
-    "user_id INTEGER PRIMARY KEY, "
-    "balance INTEGER DEFAULT 2, "
-    "used INTEGER DEFAULT 0)"
-)
-db_cur.execute(
-    "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)"
-)
-db_conn.commit()
-
-
-def get_config(key: str, default: str = "") -> str:
-    db_cur.execute("SELECT value FROM config WHERE key = ?", (key,))
-    row = db_cur.fetchone()
-    return row[0] if row else default
-
-
-def set_config(key: str, value: str):
-    db_cur.execute(
-        "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
-        (key, value),
-    )
-    db_conn.commit()
-
-
-def get_user_data(user_id: int) -> tuple:
-    db_cur.execute(
-        "SELECT balance, used FROM users WHERE user_id = ?", (user_id,)
-    )
-    row = db_cur.fetchone()
-    if not row:
-        db_cur.execute(
-            "INSERT INTO users (user_id, balance, used) VALUES (?, 2, 0)",
-            (user_id,),
-        )
-        db_conn.commit()
-        return 2, 0
-    return row[0], row[1]
-
-
-def change_balance(user_id: int, delta: int, count_used: bool = False):
-    bal, used = get_user_data(user_id)
-    new_bal = max(0, bal + delta)
-    new_used = used + (1 if count_used else 0)
-    db_cur.execute(
-        "UPDATE users SET balance = ?, used = ? WHERE user_id = ?",
-        (new_bal, new_used, user_id),
-    )
-    db_conn.commit()
-    return new_bal
-
-
-def is_admin(user_id: int) -> bool:
-    saved_admin = get_config("admin_id", "")
-    return str(user_id) == saved_admin
-
-
-# ================= ФИЛЬТРАЦИЯ СООБЩЕНИЙ =================
-GREETINGS_SET = {
-    "привет",
-    "здравствуйте",
-    "здравствуй",
-    "здарова",
-    "здорово",
-    "ку",
-    "хай",
-    "хеллоу",
-    "hello",
-    "hi",
-    "добрый день",
-    "добрый вечер",
-    "доброе утро",
-    "приветик",
-    "салам",
-    "как дела",
-    "что ты умеешь",
-    "помощь",
-    "инфо",
-    "начать",
-    "старт",
-    "бот",
-    "эй",
-    "алло",
-    "тест",
-    "проверка",
+DB = "bot_database.db"
+MSK = timezone(timedelta(hours=3))
+MAX_DAYS_AHEAD = 14
+LINE = "──────────────"
+UA = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 Chrome/120 Safari/537.36",
+    "Accept-Language": "ru-RU,ru;q=0.9",
 }
-
-BAD_ROOTS = [
-    "хуй",
-    "хуе",
-    "хуя",
-    "хуи",
-    "пизд",
-    "ебат",
-    "ебал",
-    "ебан",
-    "ебл",
-    "ебн",
-    "бляд",
-    "блят",
-    "бля",
-    "сука",
-    "суки",
-    "гандон",
-    "гондон",
-    "мудак",
-    "мудил",
-    "пидор",
-    "пидар",
-    "педик",
-    "залуп",
-    "шлюх",
-    "шалав",
-    "долбоеб",
-    "долбаеб",
-    "уеб",
-    "охуе",
-    "ахуе",
-    "нихуя",
-    "нахуй",
-    "похуй",
-    "чмо",
-    "дебил",
-    "даун",
-    "идиот",
-    "кретин",
-    "урод",
-    "тварь",
-    "мразь",
-    "жопа",
-    "жопу",
-    "срака",
-    "говно",
-    "дерьмо",
-    "ссан",
-    "сран",
-    "fuck",
-    "shit",
-    "bitch",
+BK_DOMAINS = [
+    "pari.ru", "winline.ru", "fon.bet", "betboom.ru",
+    "ligastavok.ru", "marathonbet.ru", "championat.com",
+    "sports.ru", "flashscore.ru", "khl.ru",
 ]
 
+SPORTS = {
+    "Футбол": "⚽", "Хоккей": "🏒", "Волейбол": "🏐",
+    "Киберспорт": "🎮", "Баскетбол": "🏀", "Теннис": "🎾",
+    "ММА": "🥊",
+}
+SPORT_BUTTONS = {
+    "⚽ Футбол": ("Футбол", "Реал Мадрид - Барселона"),
+    "🏒 Хоккей": ("Хоккей", "Нефтехимик - Барыс"),
+    "🏐 Волейбол": ("Волейбол", "Зенит Казань - Динамо Москва"),
+    "🎮 Киберспорт": ("Киберспорт", "NaVi - Team Spirit"),
+    "🏀 Баскетбол": ("Баскетбол", "ЦСКА - Зенит"),
+    "🎾 Теннис": ("Теннис", "Джокович - Алькарас"),
+    "🥊 ММА": ("ММА", "Setanta - Pyfer"),
+}
+PACKS = {
+    1: (50, 25),
+    5: (250, 125),
+    12: (500, 250),
+    30: (1000, 500),
+}
+PACK_LABELS = {
+    1: "1 запрос",
+    5: "5 запросов",
+    12: "12 запросов (10+2 🎁)",
+    30: "30 запросов (25+5 🎁)",
+}
 
-def pre_check_user_text(text: str) -> str:
-    clean = re.sub(r"[^\w\s]", " ", text.lower()).strip()
-    clean_single = re.sub(r"\s+", " ", clean)
-    words = clean_single.split()
-
-    if not words:
-        return (
-            "⚠️ Пожалуйста, напишите названия двух команд или игроков "
-            "(например: Арсенал - Челси)."
-        )
-
-    for w in words:
-        for bad in BAD_ROOTS:
-            if bad in w:
-                return (
-                    "⛔ Пожалуйста, общайтесь корректно и без нецензурной "
-                    "лексики!\n✍️ Введите реальное название матча."
-                )
-
-    if clean_single in GREETINGS_SET or (
-        len(words) <= 2 and words[0] in GREETINGS_SET
-    ):
-        return (
-            "👋 Привет! Я готов сделать аналитику актуального матча.\n\n"
-            "📌 Чтобы получить прогноз:\n"
-            "1️⃣ Напиши двух соперников, которые играют в ближайшее время\n"
-            "2️⃣ Или просто пришли ссылку на матч с сайта букмекера!"
-        )
-
-    if len(words) < 2 or len(clean_single) < 5:
-        return (
-            "⚠️ Для анализа нужно указать ДВУХ соперников!\n\n"
-            "✍️ Напишите их в формате: Команда 1 - Команда 2\n"
-            "Например: Арсенал - Челси или Джокович - Алькарас."
-        )
-
-    if re.search(r"(.)\1{4,}", clean_single):
-        return (
-            "⚠️ Похоже на случайный набор букв.\n"
-            "Пожалуйста, введите реальные названия команд или спортсменов!"
-        )
-
-    return "OK"
+user_sports = {}
+URL_RE = re.compile(r"https?://\S+")
 
 
-# ================= КЛАВИАТУРЫ =================
-sport_keyboard = ReplyKeyboardMarkup(
-    keyboard=[
-        [
-            KeyboardButton(text="👤 Мой баланс"),
-            KeyboardButton(text="💳 Купить запросы"),
-        ],
-        [KeyboardButton(text="⚽ Футбол"), KeyboardButton(text="🏒 Хоккей")],
-        [
-            KeyboardButton(text="🏐 Волейбол"),
-            KeyboardButton(text="🎮 Киберспорт"),
-        ],
-        [KeyboardButton(text="🏀 Баскетбол"), KeyboardButton(text="🎾 Теннис")],
-        [KeyboardButton(text="🥊 ММА")],
-    ],
-    resize_keyboard=True,
-    one_time_keyboard=False,
+# ───────────── БАЗА ДАННЫХ ─────────────
+def db_exec(sql, params=(), fetch=None):
+    conn = sqlite3.connect(DB)
+    try:
+        cur = conn.execute(sql, params)
+        res = None
+        if fetch == "one":
+            res = cur.fetchone()
+        elif fetch == "all":
+            res = cur.fetchall()
+        conn.commit()
+        return res
+    finally:
+        conn.close()
+
+
+def init_db():
+    db_exec(
+        "CREATE TABLE IF NOT EXISTS users("
+        "user_id INTEGER PRIMARY KEY, "
+        "balance INTEGER DEFAULT 2, used INTEGER DEFAULT 0)"
+    )
+    db_exec(
+        "CREATE TABLE IF NOT EXISTS config("
+        "key TEXT PRIMARY KEY, value TEXT)"
+    )
+    db_exec(
+        "CREATE TABLE IF NOT EXISTS match_cache("
+        "cache_key TEXT PRIMARY KEY, analysis TEXT, "
+        "created_date TEXT)"
+    )
+
+
+def get_cfg(key):
+    row = db_exec("SELECT value FROM config WHERE key=?",
+                  (key,), "one")
+    return row[0] if row else None
+
+
+def set_cfg(key, value):
+    db_exec("INSERT OR REPLACE INTO config(key, value) "
+            "VALUES(?, ?)", (key, str(value)))
+
+
+def is_admin(uid):
+    return str(uid) == (get_cfg("admin_id") or "")
+
+
+def ensure_user(uid):
+    db_exec("INSERT OR IGNORE INTO users(user_id) VALUES(?)",
+            (uid,))
+
+
+def get_balance(uid):
+    ensure_user(uid)
+    row = db_exec("SELECT balance FROM users WHERE user_id=?",
+                  (uid,), "one")
+    return row[0] if row else 0
+
+
+def add_balance(uid, n):
+    ensure_user(uid)
+    db_exec("UPDATE users SET balance=balance+? WHERE user_id=?",
+            (n, uid))
+
+
+def spend_request(uid):
+    db_exec("UPDATE users SET balance=balance-1, used=used+1 "
+            "WHERE user_id=? AND balance>0", (uid,))
+
+
+def cache_get(key, today):
+    row = db_exec(
+        "SELECT analysis FROM match_cache "
+        "WHERE cache_key=? AND created_date=?",
+        (key, today.isoformat()), "one")
+    return row[0] if row else None
+
+
+def cache_put(key, text, today):
+    db_exec("INSERT OR REPLACE INTO match_cache VALUES(?,?,?)",
+            (key, text, today.isoformat()))
+
+
+def make_match_cache_key(t1, t2, match_date):
+    names = sorted(re.sub(r"\W+", "", x.lower()) for x in (t1, t2))
+    tail = match_date.isoformat() if match_date else "nodate"
+    return "|".join(names) + "|" + tail
+
+
+# ───────────── ДАТЫ ─────────────
+MONTHS = {
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4,
+    "мая": 5, "июня": 6, "июля": 7, "августа": 8,
+    "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
+}
+MONTH_RE = "|".join(MONTHS.keys())
+RE_WORD_DATE = re.compile(
+    r"\b(\d{1,2})\s+(" + MONTH_RE + r")(?:\s+(\d{4}))?"
+    r"(?:\D{0,12}?(\d{1,2}:\d{2}))?",
+    re.I,
+)
+RE_NUM_FULL = re.compile(
+    r"\b(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})\b"
+    r"(?:\D{0,6}?(\d{1,2}:\d{2}))?"
+)
+RE_NUM_SHORT = re.compile(
+    r"\b(\d{1,2})\.(\d{1,2})\b(?![\.\d])"
+    r"(?:\D{0,6}?(\d{1,2}:\d{2}))?"
 )
 
 
-def get_shop_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔹 1 запрос — 50 ₽",
-                    callback_data="pack_1_50_25",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🔸 5 запросов — 250 ₽",
-                    callback_data="pack_5_250_125",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🎁 10 + 2 в подарок (12 шт.) — 500 ₽",
-                    callback_data="pack_12_500_250",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🔥 25 + 5 в подарок (30 шт.) — 1000 ₽",
-                    callback_data="pack_30_1000_500",
-                )
-            ],
-        ]
-    )
+def today_msk():
+    return datetime.now(MSK).date()
 
 
-# ================= ИИ И ПОИСК =================
-def get_working_models() -> list:
-    preferred = [
-        "openai/gpt-oss-20b",
-        "openai/gpt-oss-120b",
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-        "qwen/qwen3-32b",
-    ]
+def make_date(day, month, year, today):
     try:
-        models_data = groq_client.models.list()
-        server_models = []
-        skip_words = [
-            "whisper",
-            "guard",
-            "tts",
-            "orpheus",
-            "playai",
-            "embed",
-            "allam",
-        ]
-        for m in models_data.data:
-            m_id = m.id
-            if not any(w in m_id.lower() for w in skip_words):
-                server_models.append(m_id)
-
-        final_list = [m for m in preferred if m in server_models]
-        for m in server_models:
-            if m not in final_list:
-                final_list.append(m)
-        return final_list if final_list else preferred
-    except Exception:
-        return preferred
+        if year:
+            y = int(year)
+            if y < 100:
+                y += 2000
+            return date(y, int(month), int(day))
+        d = date(today.year, int(month), int(day))
+        if d < today - timedelta(days=60):
+            d = date(today.year + 1, int(month), int(day))
+        return d
+    except ValueError:
+        return None
 
 
-def ask_groq(system_msg: str, user_msg: str, max_tok: int = 1800) -> str:
-    models_to_try = get_working_models()
-    last_error = ""
-    for model_name in models_to_try:
-        try:
-            response = groq_client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": system_msg},
-                    {"role": "user", "content": user_msg},
-                ],
-                temperature=0.2,
-                max_tokens=max_tok,
-            )
-            result = response.choices[0].message.content or ""
-            result = re.sub(
-                r"<think>.*?</think>", "", result, flags=re.DOTALL
-            ).strip()
-            if result:
-                return result
-        except Exception as e:
-            last_error = str(e)
-    return f"Ошибка генерации: {last_error}"
+def _match_date(m, rx, today):
+    """Возвращает (date|None, time|None) для найденного совпадения."""
+    if rx is RE_WORD_DATE:
+        d = make_date(m.group(1), MONTHS[m.group(2).lower()],
+                      m.group(3), today)
+        return d, m.group(4)
+    if rx is RE_NUM_FULL:
+        d = make_date(m.group(1), m.group(2), m.group(3), today)
+        return d, m.group(4)
+    d = make_date(m.group(1), m.group(2), None, today)
+    return d, m.group(3)
 
 
-async def search_fresh_schedule(raw_input: str) -> str:
-    """
-    Ищет ТОЛЬКО свежие анонсы и расписание (за последние 5 дней),
-    чтобы точно понять, играют ли эти команды друг с другом сейчас.
-    """
-    info = ""
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    msk_tz = timezone(timedelta(hours=3))
-    cur_year = datetime.now(msk_tz).strftime("%Y")
+def find_dates(text, today, allow_short=False):
+    """Список (date, time|None) из текста."""
+    found = []
+    rxs = [RE_WORD_DATE, RE_NUM_FULL]
+    if allow_short:
+        rxs.append(RE_NUM_SHORT)
+    for rx in rxs:
+        for m in rx.finditer(text):
+            d, t = _match_date(m, rx, today)
+            if d:
+                found.append((d, t))
+    return found
 
-    # Запросы с фильтром when:5d возвращают статьи только за последние 5 дней
-    rss_queries = [
-        (f"{raw_input} прогноз when:5d", "ru", "RU"),
-        (f"{raw_input} матч расписание when:5d", "ru", "RU"),
-        (f"{raw_input} prediction match when:5d", "en", "US"),
-    ]
 
-    async with httpx.AsyncClient(
-        headers=headers, follow_redirects=True, timeout=12.0
-    ) as client:
-        for q, hl, gl in rss_queries:
+def parse_date_from_text(text, today):
+    """Дата/время из ввода пользователя.
+    Возвращает (date|None, time|None, текст_без_даты)."""
+    d, t, cleaned = None, None, text
+    for rx in (RE_WORD_DATE, RE_NUM_FULL, RE_NUM_SHORT):
+        for m in rx.finditer(text):
+            dd, tt = _match_date(m, rx, today)
+            if dd:
+                d, t = dd, tt
+                cleaned = text.replace(m.group(0), " ")
+                break
+        if d:
+            break
+    if d is None:
+        low = text.lower()
+        for word, delta in (("послезавтра", 2), ("завтра", 1),
+                            ("сегодня", 0)):
+            if word in low:
+                d = today + timedelta(days=delta)
+                cleaned = re.sub(word, " ", cleaned,
+                                 flags=re.I)
+                break
+    if d is not None and t is None:
+        mt = re.search(r"\b(\d{1,2}:\d{2})\b", cleaned)
+        if mt:
+            t = mt.group(1)
+            cleaned = cleaned.replace(mt.group(0), " ")
+    cleaned = re.sub(r"\s+в\s*$", "", cleaned.strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return d, t, cleaned
+
+
+def fmt_date(d):
+    return d.strftime("%d.%m.%Y")
+
+
+# ───────────── ФИЛЬТР ТЕКСТА ─────────────
+GREETINGS = {
+    "привет", "здравствуйте", "здарова", "хай", "hello", "hi",
+    "ку", "салют", "добрый день", "добрый вечер",
+    "доброе утро", "спасибо", "пока", "help", "хелп",
+    "тест", "test", "ок", "да", "нет", "start",
+}
+BAD_ROOTS = (
+    "хуй", "хуе", "хуя", "пизд", "ебан", "ебат", "ебал",
+    "ебуч", "еблан", "бляд", "блят", "мудак", "мудил",
+    "залуп", "пидор", "пидар", "пидр", "гандон", "дроч",
+    "шлюх", "сучк", "сука", "говн",
+)
+
+
+def pre_check_user_text(text):
+    t = text.strip()
+    low = t.lower()
+    if low.strip("!.?, ") in GREETINGS:
+        return False, ("👋 Привет! Я анализирую матчи.\n\n"
+                       "Напишите: Команда1 - Команда2\n"
+                       "или пришлите ссылку из БК.")
+    words = re.findall(r"[a-zа-яё0-9]+", low)
+    if any(w.startswith(BAD_ROOTS) for w in words):
+        return False, "🚫 Пожалуйста, без нецензурной лексики."
+    if re.search(r"(.)\1{4,}", low) or len(t) > 150:
+        return False, "🚫 Похоже на спам. Введите матч."
+    if len(t) < 5 or len(words) < 2:
+        return False, ("✍️ Введите матч полностью:\n"
+                       "Команда1 - Команда2")
+    return True, ""
+
+
+# ───────────── GROQ ─────────────
+PRIORITY = [
+    "llama-3.3-70b-versatile", "qwen/qwen3-32b",
+    "openai/gpt-oss-120b", "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+]
+EXCLUDE = ("whisper", "guard", "tts", "orpheus", "playai",
+           "embed", "allam")
+_models_cache = {"t": 0, "list": []}
+
+
+def get_working_models():
+    now = datetime.now().timestamp()
+    if _models_cache["list"] and now - _models_cache["t"] < 3600:
+        return _models_cache["list"]
+    result = []
+    try:
+        ids = [m.id for m in groq_client.models.list().data]
+        ids = [i for i in ids
+               if not any(x in i.lower() for x in EXCLUDE)]
+        result = [m for m in PRIORITY if m in ids]
+        result += [i for i in ids if i not in result]
+    except Exception as e:
+        log.warning("models.list: %s", e)
+    if not result:
+        result = PRIORITY[:]
+    _models_cache.update(t=now, list=result)
+    return result
+
+
+def _call_model(model, msgs, max_tokens, use_seed):
+    kw = dict(model=model, messages=msgs, temperature=0.0,
+              max_tokens=max_tokens)
+    if use_seed:
+        kw["seed"] = 42
+    r = groq_client.chat.completions.create(**kw)
+    return r.choices[0].message.content or ""
+
+
+def _ask_sync(system, user, max_tokens=1200):
+    msgs = [{"role": "system", "content": system},
+            {"role": "user", "content": user}]
+    for model in get_working_models():
+        for use_seed in (True, False):
             try:
-                eq = urllib.parse.quote(q)
-                g_url = (
-                    f"https://news.google.com/rss/search"
-                    f"?q={eq}&hl={hl}&gl={gl}&ceid={gl}:{hl}"
-                )
-                resp = await client.get(g_url)
-                if resp.status_code == 200:
-                    root = ET.fromstring(resp.text)
-                    for item in root.findall(".//item")[:5]:
-                        title = item.findtext("title", "")
-                        pub = item.findtext("pubDate", "")
-                        raw_d = html.unescape(item.findtext("description", ""))
-                        desc = re.sub(r"<[^>]+>", "", raw_d)
-                        info += f"[Свежая новость от {pub}]: {title} | {desc}\n"
-            except Exception:
-                pass
+                txt = _call_model(model, msgs, max_tokens,
+                                  use_seed)
+                txt = re.sub(r"<think>.*?</think>", "", txt,
+                             flags=re.S).strip()
+                if txt:
+                    return txt
+                break
+            except Exception as e:
+                log.warning("Groq %s: %s", model, e)
+                if "seed" not in str(e).lower():
+                    break
+    return None
 
-        # Дополнительно проверяем свежую выдачу Bing по прогнозам
+
+async def ask_groq(system, user, max_tokens=1200):
+    return await asyncio.to_thread(_ask_sync, system, user,
+                                   max_tokens)
+
+
+# ───────────── ПОИСК ─────────────
+def clean(s):
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def stem(name):
+    words = re.findall(r"[\wёЁ]+", name.lower())
+    if not words:
+        return ""
+    w = max(words, key=len)
+    return w[:max(4, len(w) - 2)]
+
+
+def both_in_text(text, t1, t2):
+    low = text.lower()
+    s1, s2 = stem(t1), stem(t2)
+    return bool(s1 and s2 and s1 in low and s2 in low)
+
+
+def tavily_search(query, domains=None):
+    if not tavily:
+        return []
+    try:
+        kw = dict(query=query, max_results=8,
+                  search_depth="basic")
+        if domains:
+            kw["include_domains"] = domains
+        res = tavily.search(**kw)
+        return [clean(r.get("title", "") + ". "
+                      + r.get("content", ""))
+                for r in res.get("results", [])]
+    except Exception as e:
+        log.warning("Tavily: %s", e)
+        return []
+
+
+def rss_search(query):
+    out = []
+    urls = [
+        "https://news.google.com/rss/search?q="
+        + quote(query + " when:7d")
+        + "&hl=ru&gl=RU&ceid=RU:ru",
+        "https://www.bing.com/news/search?q="
+        + quote(query) + "&format=rss",
+    ]
+    for url in urls:
         try:
-            eq = urllib.parse.quote(
-                f"{raw_input} прогноз на матч {cur_year} дата"
-            )
-            b_url = f"https://www.bing.com/search?q={eq}&format=rss"
-            resp = await client.get(b_url)
-            if resp.status_code == 200:
-                root = ET.fromstring(resp.text)
-                for item in root.findall(".//item")[:5]:
-                    title = item.findtext("title", "")
-                    desc = item.findtext("description", "")
-                    pub = item.findtext("pubDate", "")
-                    info += f"[Поиск {pub}]: {title} — {desc}\n"
-        except Exception:
-            pass
-
-    return info
+            r = httpx.get(url, headers=UA, timeout=10,
+                          follow_redirects=True)
+            if r.status_code != 200:
+                continue
+            root = ET.fromstring(r.content)
+            for item in root.iter("item"):
+                title = item.findtext("title") or ""
+                desc = html.unescape(
+                    item.findtext("description") or "")
+                desc = re.sub(r"<[^>]+>", " ", desc)
+                out.append(clean(title + ". " + desc))
+        except Exception as e:
+            log.warning("RSS: %s", e)
+    return out[:14]
 
 
-async def detect_real_sport_and_teams(
-    raw_input: str, hinted_sport: str
-) -> dict:
-    """
-    Проверяет:
-    1) Существуют ли такие команды (FAKE, если выдумка/спам).
-    2) Есть ли между ними РЕАЛЬНЫЙ актуальный матч в расписании сейчас
-       (NO_MATCH, если команды реальные, но сейчас друг с другом не играют).
-    3) ACTIVE — если матч реально запланирован в ближайшие дни или идет.
-    """
-    msk_tz = timezone(timedelta(hours=3))
-    now_dt = datetime.now(msk_tz)
-    now_str = now_dt.strftime("%d.%m.%Y")
+async def gather_snippets(t1, t2, sport):
+    q1 = f"{t1} {t2} расписание матч дата начала"
+    q2 = f"{t1} {t2} {sport} прогноз коэффициенты"
+    q3 = f"{t1} {t2} линия букмекер"
+    jobs = [
+        asyncio.to_thread(tavily_search, q1, BK_DOMAINS),
+        asyncio.to_thread(tavily_search, q2),
+        asyncio.to_thread(rss_search, q1),
+        asyncio.to_thread(rss_search, q3),
+    ]
+    results = await asyncio.gather(*jobs, return_exceptions=True)
+    seen, out = set(), []
+    for r in results:
+        if isinstance(r, Exception):
+            continue
+        for s in r:
+            key = s[:80]
+            if s and key not in seen:
+                seen.add(key)
+                out.append(s)
+    return out
 
-    fresh_info = await search_fresh_schedule(raw_input)
 
-    hint_text = (
-        f"Подсказка кнопки: {hinted_sport}"
-        if hinted_sport and hinted_sport != "авто"
-        else "Кнопка не выбрана"
-    )
+def windows_around(text, t1, t2):
+    low = text.lower()
+    s = stem(t1)
+    res = []
+    if not s:
+        return res
+    for m in re.finditer(re.escape(s), low):
+        piece = text[max(0, m.start() - 120): m.start() + 300]
+        if both_in_text(piece, t1, t2):
+            res.append(piece)
+        if len(res) >= 5:
+            break
+    return res
 
-    prompt = (
-        f"Сегодняшняя дата: {now_str}.\n"
-        f"Запрос пользователя: '{raw_input}' ({hint_text})\n\n"
-        f"Свежие данные расписания и анонсов за последние 5 дней:\n"
-        f"{fresh_info[:2500] if fresh_info else 'Свежих анонсов за 5 дней НЕ НАЙДЕНО!'}\n\n"
-        "Твоя задача — определить один из 3 статусов:\n"
-        "1. FAKE — если хотя бы одной из команд/спортсменов не существует в "
-        "реальном спорте/киберспорте, или это чушь/спам/одна команда.\n"
-        "2. NO_MATCH — если обе команды РЕАЛЬНО существуют (например, "
-        "'Ак Барс - Локомотив' или 'Реал - Барселона'), НО в свежих данных "
-        f"выше НЕТ подтверждения, что они играют ДРУГ ПРОТИВ ДРУГА сегодня "
-        f"({now_str}) или в ближайшие 3-4 дня! (Если в новостях они играют с "
-        "другими соперниками или новостей за последние дни нет — ставь NO_MATCH!).\n"
-        "3. ACTIVE — если обе команды реальны И в свежих данных выше есть "
-        "прямое подтверждение (анонс, прогноз, расписание), что матч между "
-        "ними состоится сегодня или в ближайшие дни!\n\n"
-        "Ответь СТРОГО в 4 строки:\n"
-        "СТАТУС: [ACTIVE или NO_MATCH или FAKE]\n"
-        "МАТЧ: [Соперник 1 - Соперник 2]\n"
-        "СПОРТ: [футбол / хоккей / баскетбол / теннис / волейбол / "
-        "киберспорт (CS2) / киберспорт (Dota 2) / ММА]\n"
-        "ДАТА: [реальная дата и время матча из найденных новостей]"
-    )
 
-    ai_ans = ask_groq(
-        "Ты строгий контролер спортивного расписания. "
-        "Никогда не пропускай матчи, которых нет в актуальном расписании!",
-        prompt,
-        max_tok=200,
-    )
+def pick_date(texts, today):
+    """Самая частая дата в окне [сегодня; сегодня+14]."""
+    cnt = Counter()
+    times = {}
+    limit = today + timedelta(days=MAX_DAYS_AHEAD)
+    for txt in texts:
+        seen = set()
+        for d, t in find_dates(txt, today):
+            if today <= d <= limit and d not in seen:
+                seen.add(d)
+                cnt[d] += 1
+                if t:
+                    times.setdefault(d, Counter())[t] += 1
+    if not cnt:
+        return None, None
+    best = sorted(cnt.items(), key=lambda x: (-x[1], x[0]))[0][0]
+    t = None
+    if best in times:
+        t = times[best].most_common(1)[0][0]
+    return best, t
 
-    status = "FAKE"
-    match_formatted = raw_input
-    detected_sport = (
-        hinted_sport if hinted_sport and hinted_sport != "авто" else "спорт"
-    )
-    match_date = f"{now_str} (время по линии БК)"
 
-    for line in ai_ans.splitlines():
-        up_line = line.upper()
-        if "СТАТУС:" in up_line:
-            if "ACTIVE" in up_line:
-                status = "ACTIVE"
-            elif "NO_MATCH" in up_line:
-                status = "NO_MATCH"
-            else:
-                status = "FAKE"
-        elif "МАТЧ:" in up_line:
-            val = line.split(":", 1)[1].strip().strip('"\'[]')
-            if len(val) > 2:
-                match_formatted = val
-        elif "СПОРТ:" in up_line:
-            val = line.split(":", 1)[1].strip().strip('"\'[]')
-            if len(val) > 2:
-                detected_sport = val
-        elif "ДАТА:" in up_line:
-            val = line.split(":", 1)[1].strip().strip('"\'[]')
-            if len(val) > 2:
-                match_date = val
-
-    if "-" not in match_formatted or "UNKNOWN" in match_formatted.upper():
-        status = "FAKE"
-
-    # Если за последние 5 дней вообще 0 новостей по паре — матча точно нет
-    if not fresh_info.strip() and status == "ACTIVE":
-        status = "NO_MATCH"
-
-    return {
-        "status": status,
-        "match_name": match_formatted,
-        "sport": detected_sport,
-        "match_date": match_date,
-        "initial_info": fresh_info,
+# ───────────── ОПРЕДЕЛЕНИЕ КОМАНД ─────────────
+def normalize_sport(raw, hint):
+    raw = (raw or "").strip().lower()
+    for name in SPORTS:
+        if name.lower() in raw:
+            return name
+    aliases = {
+        "футбол": "Футбол", "хоккей": "Хоккей",
+        "волей": "Волейбол", "кибер": "Киберспорт",
+        "dota": "Киберспорт", "cs": "Киберспорт",
+        "баскет": "Баскетбол", "теннис": "Теннис",
+        "mma": "ММА", "единоборств": "ММА",
     }
+    for k, v in aliases.items():
+        if k in raw:
+            return v
+    if hint in SPORTS:
+        return hint
+    return "Спорт"
 
 
-async def parse_bookmaker_link(url: str) -> dict:
-    page_data = ""
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        ),
-        "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
-    }
-    parsed_url = urllib.parse.urlparse(url)
-    full_slug = f"{parsed_url.path} {parsed_url.query} {parsed_url.fragment}"
-    url_words = urllib.parse.unquote(full_slug)
-    url_words = url_words.replace("-", " ").replace("_", " ").replace("/", " ")
-
-    async with httpx.AsyncClient(
-        headers=headers, follow_redirects=True, timeout=14.0
-    ) as client:
-        try:
-            resp = await client.get(url)
-            if resp.status_code == 200:
-                text_html = resp.text
-                titles = re.findall(
-                    r"<title[^>]*>(.*?)</title>",
-                    text_html,
-                    re.IGNORECASE | re.DOTALL,
-                )
-                metas = re.findall(
-                    r'<meta[^>]+content=["\'](.*?)["\'][^>]*>',
-                    text_html,
-                    re.IGNORECASE,
-                )
-                extracted = " | ".join(titles[:2] + metas[:8])
-                extracted = re.sub(r"<[^>]+>", " ", html.unescape(extracted))
-                page_data += f"Мета: {extracted[:1200]}\n"
-        except Exception:
-            pass
-        try:
-            jina_url = f"https://r.jina.ai/{url}"
-            j_resp = await client.get(jina_url, timeout=12.0)
-            if j_resp.status_code == 200 and len(j_resp.text) > 50:
-                page_data += f"Текст:\n{j_resp.text[:2000]}\n"
-        except Exception:
-            pass
-
-    prompt = (
-        f"Ссылка: {url}\nСлова URL: {url_words}\n{page_data}\n\n"
-        "Найди названия команд/игроков. Если в ссылке только цифры и "
-        "команды скрыты, напиши МАТЧ: UNKNOWN.\n"
-        "Ответь в две строки:\n"
-        "МАТЧ: [Команда 1 - Команда 2] (или UNKNOWN)\n"
-        "СПОРТ: [вид спорта]"
+async def identify_teams(text, hint, from_link):
+    system = (
+        "Ты проверяешь спортивный запрос. Определи двух "
+        "участников матча (команды, клубы, киберспортивные "
+        "организации или спортсмены) и вид спорта.\n"
+        "Вид спорта определяй ПО САМИМ КОМАНДАМ. Кнопка "
+        "пользователя - лишь подсказка на случай неясности.\n"
+        "Если это бессмыслица, не спорт или участники "
+        "выдуманы - СТАТУС: FAKE.\n"
+        "Если название похоже на реальную команду, но ты "
+        "сомневаешься - СТАТУС: OK.\n"
+        + ("Матч взят из линии букмекера, он реален, "
+           "FAKE не используй.\n" if from_link else "")
+        + "Названия пиши в привычной русской форме.\n"
+        "Ответ СТРОГО в формате:\n"
+        "СТАТУС: OK или FAKE\n"
+        "КОМАНДА1: ...\nКОМАНДА2: ...\n"
+        "СПОРТ: Футбол/Хоккей/Волейбол/Киберспорт/"
+        "Баскетбол/Теннис/ММА"
     )
-    ai_resp = ask_groq("Ты парсер ссылок БК.", prompt, max_tok=150)
-    match_name = "UNKNOWN"
-    sport = "авто"
-    for line in ai_resp.splitlines():
-        if "МАТЧ:" in line.upper():
-            match_name = line.split(":", 1)[1].strip().strip('"\'[]')
-        elif "СПОРТ:" in line.upper():
-            sport = line.split(":", 1)[1].strip().strip('"\'[]').lower()
-    return {
-        "match_name": match_name,
-        "sport": sport,
-        "page_data": page_data[:1200],
-    }
+    user = f"Запрос: {text}\nКнопка пользователя: {hint}"
+    ans = await ask_groq(system, user, 200)
+    if ans is None:
+        return None
+    if re.search(r"СТАТУС:\s*FAKE", ans, re.I):
+        return {"status": "FAKE"}
+    m1 = re.search(r"КОМАНДА1:\s*(.+)", ans)
+    m2 = re.search(r"КОМАНДА2:\s*(.+)", ans)
+    ms = re.search(r"СПОРТ:\s*(.+)", ans)
+    if not (m1 and m2):
+        return {"status": "FAKE"}
+    t1 = clean(m1.group(1))
+    t2 = clean(m2.group(1))
+    if not t1 or not t2 or t1.lower() == t2.lower():
+        return {"status": "FAKE"}
+    sport = normalize_sport(ms.group(1) if ms else "", hint)
+    return {"status": "OK", "t1": t1, "t2": t2, "sport": sport}
 
 
-async def search_match_info(
-    match_name: str, sport: str, extra_info: str = ""
-) -> str:
-    info = extra_info + "\n\n" if extra_info else ""
-    if tavily_client:
+# ───────────── ССЫЛКИ БК ─────────────
+def html_to_text(raw):
+    title = re.findall(r"<title[^>]*>(.*?)</title>", raw,
+                       re.I | re.S)
+    metas = re.findall(
+        r'<meta[^>]+content=["\']([^"\']+)["\']', raw, re.I)
+    body = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw,
+                  flags=re.I | re.S)
+    body = re.sub(r"<[^>]+>", " ", body)
+    head = " ".join(title + metas[:10])
+    return clean(html.unescape(head + " " + body))
+
+
+async def fetch_page_text(url):
+    text = ""
+    try:
+        async with httpx.AsyncClient(
+                timeout=12, follow_redirects=True,
+                headers=UA) as c:
+            r = await c.get(url)
+            if r.status_code == 200:
+                text = html_to_text(r.text)
+    except Exception as e:
+        log.warning("GET link: %s", e)
+    if len(text) < 300:
         try:
-            q_str = f"{match_name} {sport} прогноз статистика форма"
-            resp = tavily_client.search(
-                query=q_str, search_depth="basic", max_results=5
-            )
-            for r in resp.get("results", []):
-                info += (
-                    f"Заголовок: {r.get('title', '')}\n"
-                    f"{r.get('content', '')}\n\n"
-                )
-        except Exception:
-            pass
-
-    more_info = await search_fresh_schedule(f"{match_name} {sport}")
-    info += more_info
-    return info if info.strip() else "Используй актуальную статистику команд."
+            async with httpx.AsyncClient(
+                    timeout=20, follow_redirects=True) as c:
+                r = await c.get("https://r.jina.ai/" + url)
+                if r.status_code == 200:
+                    text = clean(r.text)
+        except Exception as e:
+            log.warning("jina: %s", e)
+    return text[:8000]
 
 
-async def generate_analysis(
-    match_name: str,
-    search_info: str,
-    sport: str,
-    confirmed_date: str = "",
-) -> str:
-    msk_tz = timezone(timedelta(hours=3))
-    now_msk = datetime.now(msk_tz).strftime("%d.%m.%Y (%H:%M МСК)")
-    date_to_show = confirmed_date if confirmed_date else now_msk
-    sp_low = sport.lower()
+async def parse_bookmaker_link(url):
+    page = await fetch_page_text(url)
+    slug = unquote(urlparse(url).path)
+    slug = re.sub(r"[-_/]+", " ", slug)
+    system = (
+        "Из ссылки и текста страницы букмекера определи ОДИН "
+        "основной матч страницы. Если страница - список многих "
+        "матчей или надёжно определить нельзя - ответь UNKNOWN. "
+        "Ничего не придумывай.\n"
+        "Формат: МАТЧ: Команда1 — Команда2"
+    )
+    user = ("URL: " + url + "\nПуть: " + slug
+            + "\nТекст страницы: " + page[:3500])
+    ans = await ask_groq(system, user, 120)
+    if not ans or "UNKNOWN" in ans.upper():
+        return None, page
+    m = re.search(r"МАТЧ:\s*(.+)", ans)
+    if not m:
+        return None, page
+    name = clean(m.group(1))
+    if len(name) < 5:
+        return None, page
+    return name, page
 
-    if any(k in sp_low for k in ["кибер", "cs", "dota", "valorant", "esport"]):
-        header_icon = "🎮 КИБЕРСПОРТ"
-        form_block = (
-            "📊 ИГРОВАЯ ФОРМА И ВИНРЕЙТ:\n"
-            "🔹 Команда 1: [последние матчи, винрейт, стрельба]\n"
-            "🔸 Команда 2: [последние матчи, винрейт, стрельба]"
-        )
-        roster_block = (
-            "🗺 МАППУЛ / ДРАФТ И СОСТАВЫ:\n"
-            "• [сильные карты/герои, замены в составе (stand-in)]"
-        )
-    elif any(k in sp_low for k in ["мма", "бокс", "ufc"]):
-        header_icon = "🥊 БОЙ"
-        form_block = (
-            "📊 АНАЛИЗ ФОРМЫ БОЙЦОВ:\n"
-            "🔹 Боец 1: [рекорд, серия, ударка/борьба]\n"
-            "🔸 Боец 2: [рекорд, серия, ударка/борьба]"
-        )
-        roster_block = (
-            "⚖️ ГАБАРИТЫ И КОНДИЦИИ:\n"
-            "• [весогонка, кардио, размах рук]"
-        )
+
+# ───────────── ПРОВЕРКА МАТЧА И ДАТЫ ─────────────
+async def resolve_match(t1, t2, sport, u_date, u_time,
+                        page, from_link):
+    today = today_msk()
+    limit = today + timedelta(days=MAX_DAYS_AHEAD)
+    snippets = await gather_snippets(t1, t2, sport)
+    pair = [s for s in snippets if both_in_text(s, t1, t2)]
+    others = [s for s in snippets if s not in pair]
+    if page:
+        pair += windows_around(page, t1, t2)
+
+    d, t = pick_date(pair, today)
+    log.info("resolve %s - %s: snippets=%d pair=%d "
+             "search_date=%s user_date=%s",
+             t1, t2, len(snippets), len(pair), d, u_date)
+
+    base = {"pair": pair, "others": others}
+    if u_date:
+        if u_date < today:
+            return dict(base, status="PAST", date=u_date)
+        if u_date > limit:
+            return dict(base, status="FAR", date=u_date)
+        return dict(base, status="OK", date=u_date,
+                    time=u_time, source="user")
+
+    if d:
+        return dict(base, status="OK", date=d, time=t,
+                    source="search")
+    if from_link:
+        return dict(base, status="OK", date=None, time=None,
+                    source="link")
+    if not pair:
+        return dict(base, status="NO_MATCH")
+    return dict(base, status="NO_DATE")
+
+
+def hint_text(t1, t2):
+    return ("✍️ Если матч есть в линии БК, добавьте дату "
+            "- и я сделаю анализ:\n"
+            f"{t1} - {t2} 30 ноября 18:30\n"
+            "Можно и так: завтра, 30.11, 30.11.26")
+
+
+# ───────────── АНАЛИЗ ─────────────
+def build_header(t1, t2, sport, d, t, source):
+    icon = SPORTS.get(sport, "🏅")
+    lines = [f"🏆 МАТЧ: {t1} — {t2}"]
+    if d:
+        ds = fmt_date(d) + (f", {t} МСК" if t else "")
+        lines.append(f"📅 Дата: {ds}")
+        if source == "user":
+            lines.append("✍️ Дата указана вами")
     else:
-        header_icon = "🏆 МАТЧ"
-        form_block = (
-            "📊 АНАЛИЗ ФОРМЫ КОМАНД:\n"
-            "🔹 Команда 1: [результаты игр, атака/оборона]\n"
-            "🔸 Команда 2: [результаты игр, атака/оборона]"
-        )
-        roster_block = (
-            "🤕 СОСТАВЫ И ПОТЕРИ:\n"
-            "• [ключевые игроки, травмы или ротация]"
-        )
+        lines.append("📅 Дата: по линии БК (уточните)")
+    lines.append(f"{icon} Дисциплина: {sport}")
+    lines.append(LINE)
+    return "\n".join(lines)
 
-    prompt = (
-        f"Текущая дата: {now_msk}.\n"
-        f"Подтвержденная дата матча: {date_to_show}.\n"
-        f"Событие: '{match_name}' | Дисциплина: {sport}.\n\n"
-        f"Найденная информация:\n{search_info}\n\n"
-        "ВАЖНО: В графе 'Дата и время' укажи ТОЛЬКО реальную дату из "
-        f"найденных новостей или '{date_to_show}'. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО "
-        "выдумывать другие месяцы!\n\n"
-        "Оформи ответ СТРОГО по шаблону:\n"
-        "══════════════════════════\n"
-        f"{header_icon}: {match_name}\n"
-        "══════════════════════════\n"
-        f"📅 Дата и время: {date_to_show}\n"
-        f"🏅 Дисциплина: {sport.capitalize()}\n\n"
-        f"{form_block}\n\n"
-        "⚔️ ЛИЧНЫЕ ВСТРЕЧИ (H2H):\n"
-        "• [история очных встреч или сравнение стилей]\n\n"
-        f"{roster_block}\n\n"
-        "📰 КОНТЕКСТ И МОТИВАЦИЯ:\n"
-        "• [турнирное положение и важные факты]\n\n"
-        "⚠️ КЛЮЧЕВЫЕ ФАКТОРЫ:\n"
-        "• [фактор 1]\n"
-        "• [фактор 2]\n\n"
-        "══════════════════════════\n"
+
+async def generate_analysis(t1, t2, sport, d, pair, others):
+    data = [s[:400] for s in pair[:8]] + \
+           [s[:300] for s in others[:3]]
+    context = "\n".join("- " + s for s in data) or "(данных нет)"
+    date_s = fmt_date(d) if d else "не указана"
+    system = (
+        "Ты спортивный аналитик. Пиши по-русски, коротко, "
+        "для экрана телефона.\n"
+        "Используй ТОЛЬКО факты из блока ДАННЫЕ. Если фактов "
+        "нет, пиши: свежих данных нет.\n"
+        "НЕ выдумывай фамилии игроков, травмы, счета и даты. "
+        "Дата матча: " + date_s + ". Других дат не пиши.\n"
+        "Ставка должна следовать из данных и быть "
+        "логичной.\n"
+        "Заголовок МАТЧ не пиши, он добавлен отдельно.\n"
+        "Строго такой формат:\n\n"
+        "📊 ФОРМА СОПЕРНИКОВ:\n"
+        "🔹 Первая команда: ...\n"
+        "🔶 Вторая команда: ...\n\n"
+        "⚔️ ОЧНЫЕ ВСТРЕЧИ (H2H):\n• ...\n\n"
+        "📋 СОСТАВЫ И КАДРЫ:\n• ...\n\n"
+        "⚠️ КЛЮЧЕВЫЕ ФАКТОРЫ:\n• ...\n\n"
+        + LINE + "\n\n"
         "🎯 ПРОГНОЗ ЭКСПЕРТА:\n"
-        "✅ Основная ставка: [конкретный исход]\n"
-        "🔥 Альтернатива / Тотал / Фора: [дополнительный вариант]\n"
-        "💡 Обоснование: [четкий вывод в 2-3 предложениях]\n"
-        "══════════════════════════"
+        "✅ Основная ставка: ...\n"
+        "🔥 Альтернатива / Тотал: ...\n"
+        "💡 Обоснование: ..."
     )
-    sys_msg = (
-        "Ты спортивный и киберспортивный аналитик. "
-        "Пиши чётко, с иконками, без звездочек (**)."
-    )
-    result = ask_groq(sys_msg, prompt, max_tok=1800)
-    return result.replace("**", "")
+    user = (f"Матч: {t1} — {t2}\nСпорт: {sport}\n"
+            f"ДАННЫЕ:\n{context}")
+    return await ask_groq(system, user, 1500)
 
 
-# ================= КОМАНДЫ АДМИНА И ОПЛАТЫ =================
-@dp.message(Command("setadmin"))
-async def cmd_setadmin(message: types.Message):
-    cur_admin = get_config("admin_id", "")
-    uid = str(message.from_user.id)
-    if not cur_admin or cur_admin == uid:
-        set_config("admin_id", uid)
-        await message.answer(
-            f"👑 Вы назначены Владельцем бота (ID: {uid})!\n\n"
-            "🛠 Команды управления:\n"
-            "• /setcard [текст] — указать ваши реквизиты карты/СБП\n"
-            "• /give [ID] [кол-во] — начислить запросы вручную\n"
-            "• /stats — статистика пользователей бота\n\n"
-            "♾ Для вас запросы в боте бесконечные!"
-        )
+# ───────────── ГЛАВНЫЙ КОНВЕЙЕР ─────────────
+async def process_request(text, hint):
+    """Возвращает (ok, текст, kind). ok=False: без списания."""
+    today = today_msk()
+    m = URL_RE.search(text)
+    page = ""
+    from_link = bool(m)
+    nocharge = "\n\n💎 Запрос с баланса НЕ списан."
+
+    if m:
+        url = m.group(0).rstrip(").,")
+        if re.search(r"/results?/", url, re.I):
+            return False, (
+                "📜 Это ссылка на страницу РЕЗУЛЬТАТОВ, а не на "
+                "предстоящий матч.\n\n"
+                "✍️ Пришлите ссылку из раздела «Линия» или "
+                "введите команды текстом:\n"
+                "Команда1 - Команда2" + nocharge), "LINK_FAIL"
+        name, page = await parse_bookmaker_link(url)
+        if not name:
+            return False, (
+                "🔗 Не удалось определить матч по ссылке "
+                "(она может быть зашифрована).\n\n"
+                "✍️ Введите команды текстом:\n"
+                "Команда1 - Команда2" + nocharge), "LINK_FAIL"
+        extra = text.replace(m.group(0), " ")
+        u_date, u_time, _ = parse_date_from_text(extra, today)
+        info = await identify_teams(name, "авто", True)
     else:
-        await message.answer("⛔ Владелец бота уже назначен.")
+        u_date, u_time, clean_text = parse_date_from_text(
+            text, today)
+        info = await identify_teams(clean_text, hint, False)
+
+    if info is None:
+        return False, ("⚠️ ИИ временно недоступен. Попробуйте "
+                       "позже." + nocharge), "ERR"
+    if info["status"] != "OK":
+        return False, (
+            "🤔 Не нашёл таких команд или это не спортивный "
+            "запрос.\n\n✍️ Введите реальный матч:\n"
+            "Команда1 - Команда2" + nocharge), "FAKE"
+
+    t1, t2, sport = info["t1"], info["t2"], info["sport"]
+    res = await resolve_match(t1, t2, sport, u_date, u_time,
+                              page, from_link)
+    st = res["status"]
+
+    if st == "PAST":
+        return False, (
+            f"⏪ Матч {t1} — {t2} ({sport}) на "
+            f"{fmt_date(res['date'])} уже прошёл. Прогноз "
+            "делаю только на предстоящие матчи." + nocharge
+        ), "PAST"
+    if st == "FAR":
+        return False, (
+            f"📆 Дата {fmt_date(res['date'])} слишком далеко. "
+            f"Анализирую матчи в пределах {MAX_DAYS_AHEAD} дней."
+            + nocharge), "FAR"
+    if st in ("NO_MATCH", "NO_DATE"):
+        return False, (
+            f"🕒 Команды {t1} — {t2} ({sport}) существуют, но "
+            "дату матча в открытых источниках подтвердить "
+            "не удалось.\n\n"
+            + hint_text(t1, t2) + nocharge), st
+
+    d, t = res.get("date"), res.get("time")
+    key = make_match_cache_key(t1, t2, d)
+    cached = cache_get(key, today)
+    if cached:
+        return True, cached, "OK"
+
+    body = await generate_analysis(t1, t2, sport, d,
+                                   res["pair"], res["others"])
+    if not body:
+        return False, ("⚠️ Не удалось получить анализ. "
+                       "Попробуйте позже." + nocharge), "ERR"
+    header = build_header(t1, t2, sport, d, t, res["source"])
+    full = header + "\n\n" + body
+    cache_put(key, full, today)
+    return True, full, "OK"
 
 
-@dp.message(Command("setcard"))
-async def cmd_setcard(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        await message.answer(
-            "✍️ Пример установки реквизитов:\n"
-            "/setcard СБП: +7 (999) 000-00-00 (Т-Банк / Сбер, Иван И.)"
-        )
-        return
-    set_config("payment_details", parts[1])
-    await message.answer(f"✅ Реквизиты для оплаты обновлены:\n{parts[1]}")
+# ───────────── КЛАВИАТУРЫ И ТЕКСТЫ ─────────────
+def main_kb():
+    rows = [
+        [KeyboardButton(text="👤 Мой баланс"),
+         KeyboardButton(text="💳 Купить запросы")],
+        [KeyboardButton(text="⚽ Футбол"),
+         KeyboardButton(text="🏒 Хоккей")],
+        [KeyboardButton(text="🏐 Волейбол"),
+         KeyboardButton(text="🎮 Киберспорт")],
+        [KeyboardButton(text="🏀 Баскетбол"),
+         KeyboardButton(text="🎾 Теннис")],
+        [KeyboardButton(text="🥊 ММА")],
+    ]
+    return ReplyKeyboardMarkup(keyboard=rows,
+                               resize_keyboard=True)
 
 
-@dp.message(Command("give"))
-async def cmd_give(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-    parts = (message.text or "").split()
-    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].isdigit():
-        await message.answer("✍️ Использование: /give ID_пользователя КОЛ_ВО")
-        return
-    target_id = int(parts[1])
-    amount = int(parts[2])
-    new_bal = change_balance(target_id, amount)
+def shop_kb():
+    rows = []
+    for n, (rub, stars) in PACKS.items():
+        rows.append([InlineKeyboardButton(
+            text=f"{PACK_LABELS[n]} — {rub} ₽",
+            callback_data=f"pack_{n}_{rub}_{stars}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def footer(uid):
+    if is_admin(uid):
+        return "👑 Режим Владельца (безлимит)"
+    return f"💎 Осталось запросов: {get_balance(uid)}"
+
+
+async def send_long(message, text):
+    while text:
+        await message.answer(text[:4000])
+        text = text[4000:]
+
+
+# ───────────── ХЕНДЛЕРЫ ─────────────
+@dp.message(CommandStart())
+async def cmd_start(message: Message):
+    ensure_user(message.from_user.id)
+    user_sports[message.from_user.id] = "авто"
     await message.answer(
-        f"✅ Пользователю {target_id} начислено +{amount} запр. "
-        f"(Баланс: {new_bal})"
-    )
-    try:
-        await bot.send_message(
-            target_id,
-            f"🎉 Вам начислено +{amount} запросов!\n"
-            f"💎 Ваш текущий баланс: {new_bal} запросов.",
-        )
-    except Exception:
-        pass
+        "🤖 YourAnalysis — спортивная аналитика\n"
+        f"{LINE}\n"
+        "Пришлите матч текстом:\n"
+        "Команда1 - Команда2\n\n"
+        "🔗 Или ссылку на матч из любой БК — я сам определю "
+        "команды и вид спорта.\n\n"
+        "📅 Можно указать дату:\n"
+        "Сибирь - Металлург Мг 30 ноября\n\n"
+        "Виды спорта: футбол, хоккей, волейбол, киберспорт, "
+        "баскетбол, теннис, ММА.\n"
+        f"{LINE}\n"
+        "🎁 2 бесплатных запроса новичкам.\n"
+        "♾ Запросы не сгорают.\n"
+        "Если матча или команд нет, запрос не списывается.",
+        reply_markup=main_kb())
 
 
-@dp.message(Command("stats"))
-async def cmd_stats(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-    db_cur.execute("SELECT COUNT(*), SUM(used) FROM users")
-    row = db_cur.fetchone()
-    total_users = row[0] or 0
-    total_used = row[1] or 0
+@dp.message(Command("version"))
+async def cmd_version(message: Message):
     await message.answer(
-        f"📊 СТАТИСТИКА БОТА:\n"
-        f"👥 Всего пользователей: {total_users}\n"
-        f"⚡ Сделано анализов: {total_used}"
-    )
+        f"🛠 Версия кода: {BOT_VERSION}\n"
+        f"Сегодня (МСК): {fmt_date(today_msk())}")
 
 
-# ================= ОБРАБОТКА ПОКУПОК =================
+@dp.message(F.text == "👤 Мой баланс")
+async def btn_balance(message: Message):
+    await message.answer(footer(message.from_user.id))
+
+
+@dp.message(F.text == "💳 Купить запросы")
+async def btn_shop(message: Message):
+    await message.answer(
+        "💳 Выберите пакет запросов:\n"
+        "Запросы не сгорают.", reply_markup=shop_kb())
+
+
+@dp.message(F.text.in_(list(SPORT_BUTTONS.keys())))
+async def btn_sport(message: Message):
+    name, example = SPORT_BUTTONS[message.text]
+    user_sports[message.from_user.id] = name
+    await message.answer(
+        f"{message.text}\n\nВведите матч, например:\n"
+        f"{example}\n\nМожно добавить дату: {example} завтра\n"
+        "Или пришлите ссылку из БК.")
+
+
 @dp.callback_query(F.data.startswith("pack_"))
-async def handle_pack_select(callback: types.CallbackQuery):
-    _, count_str, rub_str, stars_str = callback.data.split("_")
-    pay_details = get_config(
-        "payment_details",
-        "Для получения реквизитов напишите администратору бота.",
-    )
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="✅ Я перевел(а) — Проверить оплату",
-                    callback_data=f"paid_{count_str}_{rub_str}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"⭐️ Оплатить Telegram Stars ({stars_str} ⭐️)",
-                    callback_data=f"stars_{count_str}_{stars_str}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🔙 Назад к тарифам",
-                    callback_data="back_to_shop",
-                )
-            ],
-        ]
-    )
-    text = (
-        f"💳 ОФОРМЛЕНИЕ ЗАКАЗА\n"
-        f"══════════════════════════\n"
-        f"📦 Пакет: {count_str} запросов\n"
-        f"💰 Сумма к оплате: {rub_str} ₽\n"
-        f"══════════════════════════\n"
-        f"🏦 Реквизиты для перевода (Карта / СБП):\n"
-        f"{pay_details}\n\n"
-        f"📌 Переведите ровно {rub_str} ₽ по реквизитам выше и "
-        f"нажмите кнопку «✅ Я перевел(а)» — запросы начислятся после "
-        f"быстрой проверки!\n"
-        f"Либо оплатите мгновенно через Telegram Stars ⭐️"
-    )
-    await callback.message.edit_text(text, reply_markup=kb)
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "back_to_shop")
-async def handle_back_shop(callback: types.CallbackQuery):
-    text = (
-        "💳 МАГАЗИН ЗАПРОСОВ\n"
-        "══════════════════════════\n"
-        "1 запрос = 1 полный ИИ-разбор любого матча или боя.\n"
-        "Запросы не сгорают по времени!\n\n"
-        "👇 Выберите подходящий пакет:"
-    )
-    await callback.message.edit_text(text, reply_markup=get_shop_keyboard())
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("paid_"))
-async def handle_paid_notify(callback: types.CallbackQuery):
-    _, count_str, rub_str = callback.data.split("_")
-    user = callback.from_user
-    admin_id = get_config("admin_id", "")
-
-    if not admin_id:
-        await callback.answer(
-            "⚠️ Администратор еще не активировал кассу (/setadmin).",
-            show_alert=True,
-        )
-        return
-
-    uname = f"@{user.username}" if user.username else user.full_name
-    admin_kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=f"✅ Подтвердить (+{count_str} запр.)",
-                    callback_data=f"appr_{user.id}_{count_str}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="❌ Отклонить",
-                    callback_data=f"rejc_{user.id}",
-                )
-            ],
-        ]
-    )
-    await bot.send_message(
-        int(admin_id),
-        f"🔔 НОВАЯ ЗАЯВКА НА ОПЛАТУ!\n"
-        f"👤 Покупатель: {uname} (ID: {user.id})\n"
-        f"📦 Пакет: {count_str} запросов\n"
-        f"💰 Сумма: {rub_str} ₽\n\n"
-        f"Проверьте поступление и нажмите кнопку ниже:",
-        reply_markup=admin_kb,
-    )
-    await callback.message.edit_text(
-        "⏳ Заявка отправлена на проверку администратору!\n"
-        "Как только перевод будет подтвержден, бот пришлет вам уведомление "
-        "и автоматически начислит запросы."
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("appr_"))
-async def handle_admin_approve(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        return
-    _, uid_str, count_str = callback.data.split("_")
-    target_id = int(uid_str)
-    amount = int(count_str)
-    new_bal = change_balance(target_id, amount)
-
-    await callback.message.edit_text(
-        f"{callback.message.text}\n\n"
-        f"✅ ВЫДАНО: +{amount} запр. (Баланс клиента: {new_bal})"
-    )
-    try:
-        await bot.send_message(
-            target_id,
-            f"🎉 Оплата подтверждена! Вам начислено +{amount} запросов.\n"
-            f"💎 Ваш баланс: {new_bal} запросов.\n\n"
-            f"Отправьте название матча или ссылку для анализа!",
-        )
-    except Exception:
-        pass
-    await callback.answer("Запросы успешно начислены!")
-
-
-@dp.callback_query(F.data.startswith("rejc_"))
-async def handle_admin_reject(callback: types.CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        return
-    _, uid_str = callback.data.split("_")
-    target_id = int(uid_str)
-    await callback.message.edit_text(f"{callback.message.text}\n\n❌ ОТКЛОНЕНО")
-    try:
-        await bot.send_message(
-            target_id,
-            "❌ Оплата не найдена. Если вы перевели средства, "
-            "пожалуйста, проверьте чек и повторите заявку.",
-        )
-    except Exception:
-        pass
-    await callback.answer("Заявка отклонена.")
+async def cb_pack(call: CallbackQuery):
+    _, n, rub, stars = call.data.split("_")
+    card = get_cfg("card") or "Реквизиты ещё не заданы"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"⭐ Оплатить {stars} Stars",
+            callback_data=f"stars_{n}_{stars}")],
+        [InlineKeyboardButton(
+            text="✅ Я перевел(а)",
+            callback_data=f"paid_{n}_{rub}")],
+    ])
+    await call.message.answer(
+        f"📦 {PACK_LABELS[int(n)]} — {rub} ₽\n{LINE}\n"
+        f"💳 Перевод:\n{card}\n\n"
+        "После перевода нажмите «Я перевел(а)».\n"
+        "Или оплатите Telegram Stars кнопкой выше.",
+        reply_markup=kb)
+    await call.answer()
 
 
 @dp.callback_query(F.data.startswith("stars_"))
-async def handle_stars_pay(callback: types.CallbackQuery):
-    _, count_str, stars_str = callback.data.split("_")
+async def cb_stars(call: CallbackQuery):
+    _, n, stars = call.data.split("_")
     await bot.send_invoice(
-        chat_id=callback.from_user.id,
-        title=f"Пакет: {count_str} запросов на анализ",
-        description=f"Пополнение баланса бота на {count_str} прогнозов.",
-        payload=f"stars_pack_{count_str}",
+        chat_id=call.from_user.id,
+        title=PACK_LABELS[int(n)],
+        description="Пакет запросов для YourAnalysis",
+        payload=f"stars_{n}",
         provider_token="",
         currency="XTR",
-        prices=[
-            LabeledPrice(label=f"{count_str} запросов", amount=int(stars_str))
-        ],
+        prices=[LabeledPrice(label=PACK_LABELS[int(n)],
+                             amount=int(stars))],
     )
-    await callback.answer()
+    await call.answer()
 
 
 @dp.pre_checkout_query()
-async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
-    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+async def pre_checkout(q: PreCheckoutQuery):
+    await q.answer(ok=True)
 
 
 @dp.message(F.successful_payment)
-async def process_successful_payment(message: types.Message):
+async def got_payment(message: Message):
     payload = message.successful_payment.invoice_payload
-    if payload.startswith("stars_pack_"):
-        amount = int(payload.replace("stars_pack_", ""))
-        new_bal = change_balance(message.from_user.id, amount)
-        await message.answer(
-            f"🎉 Оплата Звёздами прошла успешно!\n"
-            f"➕ Начислено: {amount} запросов.\n"
-            f"💎 Ваш текущий баланс: {new_bal} запросов!"
-        )
-
-
-# ================= ОСНОВНЫЕ ХЕНДЛЕРЫ =================
-@dp.message(Command("start"))
-async def cmd_start(message: types.Message):
-    user_id = message.from_user.id
-    user_sports[user_id] = "авто"
-    bal, _ = get_user_data(user_id)
-    bal_str = "♾ Безлимит (Админ)" if is_admin(user_id) else f"{bal} шт."
-
-    welcome_text = (
-        "👋 Привет! Я ИИ-бот для спортивной аналитики и прогнозов.\n"
-        "══════════════════════════\n"
-        f"💎 Ваш баланс запросов: {bal_str}\n"
-        "🎁 (Новым пользователям дарим 2 бесплатных запроса!)\n"
-        "══════════════════════════\n"
-        "🚀 КАК ПОЛЬЗОВАТЬСЯ (2 СПОСОБА):\n\n"
-        "1️⃣ ПО НАЗВАНИЮ АКТУАЛЬНОГО МАТЧА:\n"
-        "• Напиши двух соперников, которые играют сегодня или в ближайшие дни!\n\n"
-        "2️⃣ ПО ССЫЛКЕ С САЙТА БУКМЕКЕРА 🔗:\n"
-        "• Просто отправь прямую ссылку на матч с сайта БК!\n"
-        "══════════════════════════\n"
-        "👇 Выбери вид спорта, напиши матч или открой магазин:"
-    )
-    await message.answer(welcome_text, reply_markup=sport_keyboard)
-
-
-@dp.message()
-async def handle_message(message: types.Message):
-    user_id = message.from_user.id
-    text = (message.text or "").strip()
-
-    if text == "👤 Мой баланс":
-        bal, used = get_user_data(user_id)
-        bal_str = "♾ Безлимит (Владелец)" if is_admin(user_id) else f"{bal} шт."
-        await message.answer(
-            f"👤 ВАШ ПРОФИЛЬ\n"
-            f"══════════════════════════\n"
-            f"🆔 Ваш ID: {user_id}\n"
-            f"💎 Доступно запросов: {bal_str}\n"
-            f"📊 Сделано прогнозов: {used}\n"
-            f"══════════════════════════\n"
-            f"💰 Тарифы: от 50 ₽ за 1 запрос (не сгорают!).",
-            reply_markup=get_shop_keyboard(),
-        )
-        return
-
-    if text == "💳 Купить запросы":
-        await message.answer(
-            "💳 МАГАЗИН ЗАПРОСОВ\n"
-            "══════════════════════════\n"
-            "1 запрос = 1 полный ИИ-разбор любого матча или боя.\n"
-            "Купленные запросы никогда не сгорают!\n\n"
-            "👇 Выберите пакет для пополнения:",
-            reply_markup=get_shop_keyboard(),
-        )
-        return
-
-    sports = {
-        "⚽ Футбол": ("футбол", "Арсенал - Челси"),
-        "🏒 Хоккей": ("хоккей", "Северсталь - Сибирь"),
-        "🏐 Волейбол": ("волейбол", "Зенит - Динамо"),
-        "🎮 Киберспорт": ("киберспорт", "1W Team - Eternal Fire"),
-        "🏀 Баскетбол": ("баскетбол", "Лейкерс - Уорриорз"),
-        "🎾 Теннис": ("теннис", "Джокович - Алькарас"),
-        "🥊 ММА": ("ММА", "Махачев - Царукян"),
-    }
-
-    if text in sports:
-        selected_sport, example = sports[text]
-        user_sports[user_id] = selected_sport
-        await message.answer(
-            f"✅ Выбран вид спорта: {text}\n\n"
-            f"✍️ Напиши актуальный матч из расписания (например: {example})\n"
-            "🔗 Либо отправь ссылку на матч с сайта любой БК!"
-        )
-        return
-
-    # 1. Фильтр приветствий, мата и спама
-    url_match = re.search(r"https?://\S+", text)
-    if not url_match:
-        filter_response = pre_check_user_text(text)
-        if filter_response != "OK":
-            await message.answer(filter_response)
-            return
-
-    # ПРОВЕРКА БАЛАНСА ПЕРЕД АНАЛИЗОМ
-    bal, _ = get_user_data(user_id)
-    if bal <= 0 and not is_admin(user_id):
-        await message.answer(
-            "🔒 У вас закончились доступные запросы!\n\n"
-            "💎 Пополните баланс, чтобы продолжить получать аналитику:\n"
-            "• 1 запрос — 50 ₽\n"
-            "• 5 запросов — 250 ₽\n"
-            "• 10 + 2 в подарок — 500 ₽\n\n"
-            "👇 Выберите удобный пакет ниже:",
-            reply_markup=get_shop_keyboard(),
-        )
-        return
-
-    # 2. Анализ по ССЫЛКЕ
-    if url_match:
-        url = url_match.group(0)
-        status_msg = await message.answer(
-            "🔗 Перехожу по ссылке букмекера и определяю матч..."
-        )
-        try:
-            parsed = await parse_bookmaker_link(url)
-            match_name = parsed["match_name"]
-            detected_sport = parsed["sport"]
-            extra_page_info = parsed["page_data"]
-
-            if match_name == "UNKNOWN" or len(match_name) < 3:
-                user_sports[user_id] = "авто"
-                await status_msg.edit_text(
-                    "🔒 Этот букмекер шифрует названия команд внутри ссылки.\n"
-                    "✍️ Просто напиши названия команд в ответ "
-                    "(запрос за эту ссылку НЕ списан)!"
-                )
-                return
-
-            await status_msg.edit_text(
-                f"✅ Матч: {match_name} ({detected_sport})\n"
-                "📰 Собираю статистику и новости..."
-            )
-            search_info = await search_match_info(
-                match_name, detected_sport, extra_page_info
-            )
-            await status_msg.edit_text("🤖 Формирую аналитическую сводку...")
-            analysis = await generate_analysis(
-                match_name, search_info, detected_sport
-            )
-
-            if not is_admin(user_id):
-                rem = change_balance(user_id, -1, count_used=True)
-                footer = f"\n\n💎 Осталось запросов: {rem}"
-            else:
-                footer = "\n\n👑 Режим Владельца (безлимит)"
-
-            await status_msg.edit_text("✅ Готово!")
-            await message.answer(analysis + footer)
-        except Exception as e:
-            await status_msg.edit_text(f"❌ Ошибка: {str(e)}")
-        return
-
-    # 3. Анализ по НАЗВАНИЮ МАТЧА (проверка команд + проверка расписания!)
-    hinted_sport = user_sports.get(user_id, "авто")
-    status_msg = await message.answer(
-        f"🔍 Проверяю актуальное расписание матчей: {text}..."
-    )
-
     try:
-        detected = await detect_real_sport_and_teams(text, hinted_sport)
-        status = detected["status"]
-        real_match = detected["match_name"]
-        real_sport = detected["sport"]
-        match_date = detected["match_date"]
-        init_info = detected["initial_info"]
+        n = int(payload.split("_")[1])
+    except Exception:
+        return
+    add_balance(message.from_user.id, n)
+    await message.answer(
+        f"✅ Оплата получена! Начислено запросов: {n}\n"
+        + footer(message.from_user.id))
 
-        # Если команды выдуманные
-        if status == "FAKE":
-            await status_msg.edit_text(
-                "❌ Не удалось найти таких соперников в профессиональном "
-                "спорте или киберспорте!\n\n"
-                "📌 Проверьте правильность написания обеих команд.\n"
-                "💎 Запрос с вашего баланса НЕ списан."
-            )
-            return
 
-        # Если команды реальные, но матча между ними сейчас НЕТ
-        if status == "NO_MATCH":
-            await status_msg.edit_text(
-                f"📅 Команды {real_match} ({real_sport.capitalize()}) "
-                "действительно существуют, но сейчас между ними НЕТ "
-                "запланированного матча в расписании на ближайшие дни!\n\n"
-                "✍️ Пожалуйста, введите актуальный матч, который состоится "
-                "в ближайшее время, или отправьте прямую ссылку с сайта БК.\n"
-                "💎 Запрос с вашего баланса НЕ списан."
-            )
-            return
+@dp.callback_query(F.data.startswith("paid_"))
+async def cb_paid(call: CallbackQuery):
+    _, n, rub = call.data.split("_")
+    admin = get_cfg("admin_id")
+    if not admin:
+        await call.answer("Владелец не назначен", show_alert=True)
+        return
+    u = call.from_user
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="✅ Подтвердить",
+            callback_data=f"appr_{u.id}_{n}"),
+        InlineKeyboardButton(
+            text="❌ Отклонить",
+            callback_data=f"rejc_{u.id}"),
+    ]])
+    await bot.send_message(
+        int(admin),
+        f"💰 Заявка на оплату\nПользователь: "
+        f"@{u.username or '-'} (ID {u.id})\n"
+        f"Пакет: {PACK_LABELS[int(n)]} — {rub} ₽",
+        reply_markup=kb)
+    await call.message.answer(
+        "⏳ Заявка отправлена. Запросы придут после проверки.")
+    await call.answer()
 
-        await status_msg.edit_text(
-            f"✅ Матч найден в расписании: {real_match}\n"
-            f"📅 Дата: {match_date}\n"
-            f"🏅 Дисциплина: {real_sport.capitalize()}\n"
-            "📰 Собираю свежую статистику и форму..."
-        )
-        search_info = await search_match_info(real_match, real_sport, init_info)
-        await status_msg.edit_text("🤖 Формирую аналитическую сводку...")
-        analysis = await generate_analysis(
-            real_match, search_info, real_sport, match_date
-        )
 
-        if not is_admin(user_id):
-            rem = change_balance(user_id, -1, count_used=True)
-            footer = f"\n\n💎 Осталось запросов: {rem}"
-        else:
-            footer = "\n\n👑 Режим Владельца (безлимит)"
-
-        await status_msg.edit_text("✅ Готово!")
-        await message.answer(analysis + footer)
+@dp.callback_query(F.data.startswith("appr_"))
+async def cb_appr(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    _, uid, n = call.data.split("_")
+    add_balance(int(uid), int(n))
+    await call.message.edit_text(
+        call.message.text + "\n\n✅ Подтверждено")
+    try:
+        await bot.send_message(
+            int(uid),
+            f"✅ Оплата подтверждена! Начислено: {n}\n"
+            + footer(int(uid)))
     except Exception as e:
-        await status_msg.edit_text(f"❌ Произошла ошибка: {str(e)}")
+        log.warning("notify: %s", e)
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("rejc_"))
+async def cb_rejc(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    uid = int(call.data.split("_")[1])
+    await call.message.edit_text(
+        call.message.text + "\n\n❌ Отклонено")
+    try:
+        await bot.send_message(
+            uid, "❌ Оплата не подтверждена. Если это "
+                 "ошибка, напишите владельцу.")
+    except Exception as e:
+        log.warning("notify: %s", e)
+    await call.answer()
+
+
+# ───────────── АДМИН-КОМАНДЫ ─────────────
+@dp.message(Command("setadmin"))
+async def cmd_setadmin(message: Message):
+    cur = get_cfg("admin_id")
+    uid = message.from_user.id
+    if not cur:
+        set_cfg("admin_id", uid)
+        await message.answer("👑 Вы назначены владельцем.")
+    elif str(uid) == cur:
+        await message.answer("Вы уже владелец.")
+    else:
+        await message.answer("Нет доступа.")
+
+
+@dp.message(Command("setcard"))
+async def cmd_setcard(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Формат: /setcard реквизиты")
+        return
+    set_cfg("card", parts[1])
+    await message.answer("✅ Реквизиты сохранены.")
+
+
+@dp.message(Command("give"))
+async def cmd_give(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split()
+    try:
+        uid, n = int(parts[1]), int(parts[2])
+    except Exception:
+        await message.answer("Формат: /give ID количество")
+        return
+    add_balance(uid, n)
+    await message.answer(f"✅ Начислено {n} запр. пользователю {uid}")
+
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    row = db_exec(
+        "SELECT COUNT(*), COALESCE(SUM(used),0), "
+        "COALESCE(SUM(balance),0) FROM users", fetch="one")
+    await message.answer(
+        f"📊 Пользователей: {row[0]}\n"
+        f"Использовано запросов: {row[1]}\n"
+        f"Остатки на балансах: {row[2]}")
+
+
+# ───────────── ОСНОВНОЙ ОБРАБОТЧИК ─────────────
+@dp.message(F.text)
+async def handle_text(message: Message):
+    uid = message.from_user.id
+    text = message.text.strip()
+    if text.startswith("/"):
+        return
+    ensure_user(uid)
+    has_link = bool(URL_RE.search(text))
+
+    if not has_link:
+        ok, reason = pre_check_user_text(text)
+        if not ok:
+            await message.answer(reason)
+            return
+
+    if not is_admin(uid) and get_balance(uid) <= 0:
+        await message.answer(
+            "😔 Запросы закончились.\n"
+            "💳 Выберите пакет:", reply_markup=shop_kb())
+        return
+
+    status = await message.answer(
+        "⏳ Проверяю матч, дату и свежие данные...")
+    hint = user_sports.get(uid, "авто")
+    try:
+        ok, result, kind = await process_request(text, hint)
+    except Exception as e:
+        log.exception("process_request: %s", e)
+        ok, result, kind = False, (
+            "⚠️ Произошла ошибка. Попробуйте ещё раз.\n"
+            "💎 Запрос НЕ списан."), "ERR"
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+    if kind == "LINK_FAIL":
+        user_sports[uid] = "авто"
+
+    if not ok:
+        await send_long(message, result)
+        return
+
+    if not is_admin(uid):
+        spend_request(uid)
+    await send_long(message, result + "\n" + LINE + "\n"
+                    + footer(uid))
 
 
 async def main():
-    print("🚀 БОТ С ПРОВЕРКОЙ РАСПИСАНИЯ ЗАПУЩЕН")
+    init_db()
+    log.info("=== СТАРТ БОТА, версия кода: %s ===", BOT_VERSION)
+    await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
 
