@@ -29,7 +29,7 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
 
-BOT_VERSION = "2026-11-28-r5"
+BOT_VERSION = "2026-11-28-r6"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -112,6 +112,7 @@ PACK_LABELS = {
 
 user_sports = {}
 SRC_ERR = {}
+TAVILY_DEAD = {"v": False}
 URL_RE = re.compile(r"https?://\S+")
 
 
@@ -514,6 +515,8 @@ def tavily_search(query, domains=None):
     if not tavily:
         SRC_ERR["tavily"] = "нет клиента/ключа"
         return []
+    if TAVILY_DEAD["v"]:
+        return []
     try:
         kw = dict(query=query, max_results=6,
                   search_depth="basic")
@@ -525,7 +528,12 @@ def tavily_search(query, domains=None):
                       + r.get("content", ""))
                 for r in res.get("results", [])]
     except Exception as e:
-        SRC_ERR["tavily"] = str(e)[:90]
+        msg = str(e)
+        SRC_ERR["tavily"] = msg[:90]
+        if "403" in msg or "401" in msg:
+            TAVILY_DEAD["v"] = True
+            SRC_ERR["tavily"] = "отключён до перезапуска: " \
+                + msg[:60]
         log.warning("Tavily: %s", e)
         return []
 
@@ -627,68 +635,54 @@ def wiki_search(query, lang="en"):
     return out
 
 
-SDB = "https://www.thesportsdb.com/api/v1/json/3/"
-
-
-def sportsdb(name):
-    out = []
-    data = http_json(SDB + "searchteams.php", "sportsdb",
-                     params={"t": name}, headers=API_UA)
-    if data is None:
-        return []
-    teams = data.get("teams") or []
-    if not teams:
-        SRC_ERR["sportsdb"] = "ok, 0 команд"
-        return []
-    tm = teams[0]
-    desc = clean(tm.get("strDescriptionEN") or "")[:350]
-    out.append("%s (%s, %s). %s" % (
-        tm.get("strTeam"), tm.get("strLeague"),
-        tm.get("strCountry"), desc))
-    d2 = http_json(SDB + "eventslast.php", "sportsdb",
-                   params={"id": tm.get("idTeam")},
-                   headers=API_UA)
-    evs = ((d2 or {}).get("results")) or []
-    rows = []
-    for e in evs[:5]:
-        rows.append("%s %s %s-%s" % (
-            e.get("dateEvent"), e.get("strEvent"),
-            e.get("intHomeScore"), e.get("intAwayScore")))
-    if rows:
-        out.append("Last matches of %s: %s" % (
-            tm.get("strTeam"), "; ".join(rows)))
-    SRC_ERR["sportsdb"] = "ok"
-    return out
+def alt_or_empty(alt, base):
+    a = base_name(alt)
+    if not a or a in ("-", "—"):
+        return ""
+    if a.lower() == base_name(base).lower():
+        return ""
+    return a
 
 
 async def english_names(t1, t2, sport):
+    """Возвращает (en1, alt1, en2, alt2, league)."""
     system = (
         "Переведи названия спортивных команд или спортсменов "
         "на английский так, как их пишут в международных "
-        "источниках (Flashscore, Wikipedia). Пометку (ж) "
-        "отбрасывай. Если не уверен - транслитерируй.\n"
-        "Ответ строго:\nEN1: ...\nEN2: ..."
+        "источниках (Flashscore, Sofascore, Wikipedia).\n"
+        "Для каждой команды дай основное написание (EN) и "
+        "ОДНО альтернативное (ALT): официальное полное "
+        "название клуба или другая транслитерация. Если "
+        "альтернативы нет - пиши '-'.\n"
+        "Пометку (ж) отбрасывай. Назови лигу или турнир, где "
+        "играют команды (если знаешь), иначе '-'.\n"
+        "Ответ строго:\nEN1: ...\nALT1: ...\nEN2: ...\n"
+        "ALT2: ...\nЛИГА: ..."
     )
     user = "Спорт: %s\n1: %s\n2: %s" % (sport, t1, t2)
-    ans = await ask_groq(system, user, 100)
+    ans = await ask_groq(system, user, 150)
     e1, e2 = base_name(t1), base_name(t2)
+    a1 = a2 = league = ""
     if ans:
-        m1 = re.search(r"EN1:\s*(.+)", ans)
-        m2 = re.search(r"EN2:\s*(.+)", ans)
-        if m1:
-            e1 = clean(m1.group(1))
-        if m2:
-            e2 = clean(m2.group(1))
-    return e1, e2
+        def grab(tag):
+            mm = re.search(tag + r":\s*(.+)", ans)
+            return clean(mm.group(1)) if mm else ""
+        e1 = grab("EN1") or e1
+        e2 = grab("EN2") or e2
+        a1 = alt_or_empty(grab("ALT1"), e1)
+        a2 = alt_or_empty(grab("ALT2"), e2)
+        league = grab("ЛИГА")
+        if league in ("-", "—"):
+            league = ""
+    return e1, a1, e2, a2, league
 
 
-async def gather_team(ru, en, sport, women):
+async def gather_team(ru, en, alt, sport, women, league):
     rb, eb = base_name(ru), base_name(en)
     sp = SPORT_EN.get(sport, sport)
     w = " women" if women else ""
     wr = " женщины" if women else ""
     jobs = [
-        asyncio.to_thread(sportsdb, eb),
         asyncio.to_thread(wiki_search, eb + " " + sp, "en"),
         asyncio.to_thread(
             serper_search,
@@ -707,11 +701,21 @@ async def gather_team(ru, en, sport, women):
         asyncio.to_thread(
             rss_search, rb + wr + " " + sport, "ru"),
     ]
+    if alt:
+        jobs.append(asyncio.to_thread(
+            serper_search,
+            alt + w + " " + sp + " results schedule"))
+        jobs.append(asyncio.to_thread(
+            wiki_search, alt + " " + sp, "en"))
+    if league:
+        jobs.append(asyncio.to_thread(
+            serper_search,
+            eb + " " + league + w + " standings results"))
     res = await asyncio.gather(*jobs, return_exceptions=True)
     return merge(res)
 
 
-async def gather_pair(t1, t2, e1, e2, sport, women):
+async def gather_pair(t1, t2, e1, e2, a1, a2, sport, women):
     r1, r2 = base_name(t1), base_name(t2)
     b1, b2 = base_name(e1), base_name(e2)
     sp = SPORT_EN.get(sport, sport)
@@ -741,6 +745,11 @@ async def gather_pair(t1, t2, e1, e2, sport, women):
         asyncio.to_thread(
             rss_search, r1 + " " + r2 + " " + sport, "ru"),
     ]
+    if a1 or a2:
+        jobs.append(asyncio.to_thread(
+            serper_search,
+            (a1 or b1) + " vs " + (a2 or b2) + w + " " + sp
+            + " odds prediction"))
     res = await asyncio.gather(*jobs, return_exceptions=True)
     return merge(res)
 
@@ -928,30 +937,31 @@ async def resolve_match(t1, t2, sport, u_date, u_time,
         if u_date > limit:
             return {"status": "FAR", "date": u_date}
 
-    e1, e2 = await english_names(t1, t2, sport)
+    e1, a1, e2, a2, league = await english_names(t1, t2, sport)
     women = is_women(t1, t2)
     d1, d2, dp = await asyncio.gather(
-        gather_team(t1, e1, sport, women),
-        gather_team(t2, e2, sport, women),
-        gather_pair(t1, t2, e1, e2, sport, women),
+        gather_team(t1, e1, a1, sport, women, league),
+        gather_team(t2, e2, a2, sport, women, league),
+        gather_pair(t1, t2, e1, e2, a1, a2, sport, women),
     )
-    team1 = [s for s in d1 if rel(s, t1, e1)]
-    team2 = [s for s in d2 if rel(s, t2, e2)]
+    team1 = [s for s in d1 if rel(s, t1, e1, a1)]
+    team2 = [s for s in d2 if rel(s, t2, e2, a2)]
     pair = [s for s in dp
             if both_in_text(s, t1, t2)
-            or both_in_text(s, e1, e2)]
+            or both_in_text(s, e1, e2)
+            or both_in_text(s, a1 or e1, a2 or e2)]
     if page:
         pair += windows_around(page, t1, t2)
     level = data_level(len(team1), len(team2), len(pair))
     d, t = pick_date(pair, today)
-    log.info("resolve %s | %s (%s | %s): t1=%d t2=%d pair=%d "
-             "level=%s search_date=%s user_date=%s",
-             t1, t2, e1, e2, len(team1), len(team2),
-             len(pair), level, d, u_date)
+    log.info("resolve %s | %s (%s/%s | %s/%s | %s): t1=%d t2=%d "
+             "pair=%d level=%s search_date=%s user_date=%s",
+             t1, t2, e1, a1, e2, a2, league, len(team1),
+             len(team2), len(pair), level, d, u_date)
     log.info("sources: %s", SRC_ERR)
 
     base = {"team1": team1, "team2": team2, "pair": pair,
-            "level": level, "en": (e1, e2)}
+            "level": level}
     if level == "none":
         return dict(base, status="NO_DATA")
     if u_date:
@@ -984,6 +994,8 @@ def build_header(t1, t2, sport, d, t, source, level):
         lines.append("📅 Дата: " + ds)
         if source == "user":
             lines.append("✍️ Дата указана вами")
+        elif source == "search":
+            lines.append("🔎 Дата из источников, сверьте с БК")
     else:
         lines.append("📅 Дата: по линии БК (уточните)")
     lines.append("%s Дисциплина: %s" % (icon, sport))
@@ -1233,7 +1245,6 @@ async def cmd_diag(message: Message):
         ("rss_en", rss_search, (q, "en")),
         ("bing_web", bing_web, (q,)),
         ("wiki", wiki_search, (q, "en")),
-        ("sportsdb", sportsdb, ("Barcelona",)),
     ]
     lines = []
     for name, fn, args in tests:
