@@ -2,9 +2,11 @@ import os
 import re
 import json
 import html
+import shutil
 import asyncio
 import logging
 import sqlite3
+import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -18,10 +20,10 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton,
-    LabeledPrice,
+    LabeledPrice, FSInputFile,
 )
 
-BOT_VERSION = "2026-12-01-r8"
+BOT_VERSION = "2026-12-01-r9"
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -32,7 +34,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 SERPER_API_KEY = os.getenv("SERPER_API_KEY")
 
-DB_PATH = "bot_database.db"
+DB_PATH = os.getenv("DB_PATH", "bot_database.db")
 MSK = timezone(timedelta(hours=3))
 MAX_DAYS_AHEAD = 14
 LINE = "──────────────"
@@ -65,9 +67,11 @@ URL_RE = re.compile(r"https?://\S+")
 HTTP = None
 BUSY = set()
 HINTS = {}
+PENDING = {}
+ASK = "__ASK_SPORT__"
 TAVILY_DEAD = {"v": False}
 LAST_DB_ERROR = {"text": ""}
-LAST = {"title": "", "t1": [], "t2": [], "pair": []}
+LAST = {"title": "", "sport": "", "t1": [], "t2": [], "pair": []}
 
 # ---------------------------------------------------------------
 # Сообщения
@@ -93,7 +97,7 @@ MSG_AI_DOWN = (
 MSG_NO_DATA = (
     "📭 Не нашёл результатов матчей этих команд: только общие "
     "страницы или прогнозы сайтов. Анализ был бы пустым.\n"
-    "Попробуйте написать названия иначе или по-английски.\n"
+    "Попробуйте написать полные названия клубов.\n"
     "Запрос не списан."
 )
 MSG_RESULT_PAGE = (
@@ -121,10 +125,12 @@ WELCOME = (
     "👋 Я YourAnalysis — разбираю матчи по свежим данным.\n\n"
     "Как пользоваться:\n"
     "1) Напишите матч: Спартак - ЦСКА\n"
-    "2) Можно добавить дату и время по Москве: "
-    "Спартак - ЦСКА 05.12 19:30\n"
+    "2) Можно добавить дату и время по Москве (время через "
+    "двоеточие): Спартак - ЦСКА 05.12 19:30\n"
     "3) Или пришлите ссылку на матч из БК. Если БК шифрует ссылку "
-    "и я не вижу команды, напишите их рядом со ссылкой.\n\n"
+    "и я не вижу команды, напишите их рядом со ссылкой.\n"
+    "4) Пишите полные названия клубов, например: "
+    "Кливленд Кавальерс - Индиана Пэйсерс.\n\n"
     "Виды спорта: футбол, хоккей, волейбол, киберспорт, "
     "баскетбол, теннис, ММА.\n"
     "🎁 2 бесплатных запроса новым пользователям.\n"
@@ -153,6 +159,8 @@ def db_exec(sql, args=(), fetch=None):
 
 
 def init_db():
+    folder = os.path.dirname(os.path.abspath(DB_PATH))
+    os.makedirs(folder, exist_ok=True)
     db_exec(
         "CREATE TABLE IF NOT EXISTS users("
         "user_id INTEGER PRIMARY KEY, "
@@ -169,6 +177,14 @@ def init_db():
         "created TEXT, uid INTEGER, teams TEXT, "
         "mdate TEXT, bet TEXT, level TEXT)"
     )
+    if not get_config("db_created"):
+        stamp = datetime.now(MSK).strftime("%d.%m.%Y %H:%M")
+        set_config("db_created", stamp)
+    try:
+        n = int(get_config("starts", "0") or 0) + 1
+    except ValueError:
+        n = 1
+    set_config("starts", str(n))
 
 
 def get_config(key, default=""):
@@ -183,8 +199,14 @@ def set_config(key, value):
     db_exec("INSERT INTO config(key, value) VALUES(?,?)", (key, value))
 
 
+def admin_id():
+    env = (os.getenv("ADMIN_ID") or "").strip()
+    return env or get_config("admin_id")
+
+
 def is_admin(uid):
-    return get_config("admin_id") == str(uid)
+    a = admin_id()
+    return bool(a) and a == str(uid)
 
 
 def ensure_user(uid):
@@ -288,6 +310,7 @@ def db_report():
     )
     fc = db_exec("SELECT COUNT(*) FROM forecasts", fetch="one")[0]
     cc = db_exec("SELECT COUNT(*) FROM match_cache", fetch="one")[0]
+    env_adm = "да" if os.getenv("ADMIN_ID") else "нет"
     return (
         f"📊 Пользователей: {users[0]}\n"
         f"Использовано запросов: {users[1]}\n"
@@ -296,8 +319,40 @@ def db_report():
         f"Записей в кэше: {cc}\n"
         f"БД: {os.path.abspath(DB_PATH)}\n"
         f"Размер файла: {size} байт\n"
+        f"🗓 БД создана: {get_config('db_created', '?')}\n"
+        f"🔁 Запусков бота с тех пор: {get_config('starts', '?')}\n"
+        f"ADMIN_ID в переменных: {env_adm}\n"
         f"Версия: {BOT_VERSION}"
     )
+
+
+def make_backup_file():
+    tmp = os.path.join(tempfile.gettempdir(), "bot_backup.db")
+    src = sqlite3.connect(DB_PATH)
+    dst = sqlite3.connect(tmp)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return tmp
+
+
+async def send_backup(reason):
+    adm = admin_id()
+    if not adm:
+        return
+    try:
+        path = make_backup_file()
+        stamp = datetime.now(MSK).strftime("%d.%m %H:%M")
+        await bot.send_document(
+            int(adm),
+            FSInputFile(path, filename="bot_database_backup.db"),
+            caption=f"💾 Копия БД ({reason}, {stamp}). "
+            "Для восстановления отправьте этот файл боту.",
+        )
+    except Exception:
+        log.exception("send_backup failed")
 
 
 # ---------------------------------------------------------------
@@ -572,19 +627,29 @@ SPORT_WORDS = {
     "football": (
         "football", "soccer", "футбол", "la liga", "serie a",
         "bundesliga", "premier league", "uefa", "fifa",
+        "лига чемпионов", "чемпионата мира по футболу",
     ),
-    "hockey": ("hockey", "хоккей", "nhl", "khl", "кхл", "нхл"),
+    "hockey": (
+        "hockey", "хоккей", "nhl", "khl", "кхл", "нхл", "шайб",
+    ),
     "volleyball": (
         "volleyball", "волейбол", "v-league", "v league",
     ),
     "basketball": (
-        "basketball", "баскетбол", "nba", "euroleague", "евролиг",
+        "basketball", "баскетбол", "nba", "нба", "wnba",
+        "euroleague", "евролиг",
     ),
-    "tennis": ("tennis", "теннис", "atp", "wta", "wimbledon"),
+    "tennis": (
+        "tennis", "теннис", "atp", "wta", "wimbledon", "атп",
+    ),
     "mma": ("mma", "ufc", "bellator", "единоборств"),
     "esports": (
         "esports", "e-sports", "киберспорт", "cs2", "dota",
         "valorant", "league of legends", "hltv", "liquipedia",
+    ),
+    "other": (
+        "mlb", "nfl", "ncaa", "baseball", "бейсбол", "election",
+        "выборы", "republican", "democrat", "senate",
     ),
 }
 SPORT_RE = {
@@ -598,13 +663,24 @@ SPORT_RE = {
 
 
 def sport_ok(text, sport):
+    if SPORT_RE["other"].search(text):
+        return False
     own = SPORT_RE.get(sport)
     if own and own.search(text):
         return True
     for k, rx in SPORT_RE.items():
-        if k != sport and rx.search(text):
+        if k not in (sport, "other") and rx.search(text):
             return False
     return True
+
+
+def sport_hits(frags):
+    c = Counter()
+    for f in frags:
+        for k in SPORTS:
+            if SPORT_RE[k].search(f):
+                c[k] += 1
+    return c
 
 
 TIP_RE = re.compile(
@@ -615,13 +691,18 @@ TIP_RE = re.compile(
 RESULT_RE = re.compile(
     r"\b(won|wins|beat|beats|defeated|defeats|lost|loses|loss|"
     r"drew|victory|thrashed|edged|downed)\b|draw with"
-    r"|победил|победа|обыграл|разгромил|проиграл|поражени|уступил|"
+    r"|побед|обыграл|разгромил|проиграл|поражени|уступил|"
     r"одолел|ничь|выиграл|вничью|переиграл",
     re.I,
 )
-SCORE1 = re.compile(r"(?<![\d.:/-])\d\s?[-–:]\s?\d(?![\d.:/-])")
-SCORE2 = re.compile(
-    r"(?<![\d.:/-])\d{2,3}\s?[-–]\s?\d{2,3}(?![\d.:/-])"
+SC_BEF = r"(?<![\d.:/-])"
+SC_AFT = r"(?![\d:/-]|\.\d)"
+SCORE1 = re.compile(SC_BEF + r"\d\s?[-–:]\s?\d" + SC_AFT)
+SCORE2 = re.compile(SC_BEF + r"\d{2,3}\s?[-–]\s?\d{2,3}" + SC_AFT)
+SCORE3 = re.compile(
+    SC_BEF
+    + r"(?:\d{2,3}\s:\s\d{2,3}|\d{3}\s?:\s?\d{2,3}|\d{2}:\d{3})"
+    + SC_AFT
 )
 
 
@@ -629,12 +710,19 @@ def is_tip(f):
     return bool(TIP_RE.search(f))
 
 
-def is_fact(f):
+def has_result(f):
     today = datetime.now(MSK).date()
     t = strip_dates(f, today)
     if RESULT_RE.search(t):
         return True
-    return bool(SCORE1.search(t) or SCORE2.search(t))
+    return bool(
+        SCORE1.search(t) or SCORE2.search(t) or SCORE3.search(t)
+    )
+
+
+def is_fact(f, sport):
+    own = SPORT_RE.get(sport)
+    return bool(own and own.search(f)) and has_result(f)
 
 
 def build_team(raw, en, alt):
@@ -803,31 +891,39 @@ def dedupe(frags, limit):
 
 async def gather_team(t, league, sport):
     ru, en, alt = t["ru"], t["en"], t["alt"]
+    sp_en = {
+        "football": "football", "hockey": "hockey",
+        "volleyball": "volleyball", "basketball": "basketball",
+        "tennis": "tennis", "mma": "mma", "esports": "esports",
+    }.get(sport, "")
+    sp_ru = SPORTS[sport][1].lower()
     wm = ""
     if t["women"] and "women" not in en.lower():
         wm = " women"
     jobs = []
     if ru:
         jobs += [
-            s_serper(f"{ru} последние матчи результаты", "ru", "ru"),
-            s_rss(gnews_url(ru, "ru")),
-            s_rss(bnews_url(ru, "ru")),
+            s_serper(
+                f"{ru} {sp_ru} последние матчи результаты", "ru", "ru"
+            ),
+            s_rss(gnews_url(f"{ru} {sp_ru}", "ru")),
+            s_rss(bnews_url(f"{ru} {sp_ru}", "ru")),
             s_wiki("ru", ru),
         ]
     if en:
-        q = f"{en}{wm} {league} recent results".strip()
-        q2 = f"{en} {league} results".strip()
+        q = f"{en}{wm} {sp_en} {league} recent results".strip()
+        q2 = f"{en} {sp_en} {league} results".strip()
         jobs += [
             s_serper(q, "us", "en"),
             s_tavily(q),
-            s_rss(gnews_url(en, "en")),
+            s_rss(gnews_url(f"{en} {sp_en}", "en")),
             s_rss(bnews_url(en, "en")),
             s_rss(bweb_url(q2, "en")),
             s_wiki("en", en),
         ]
     if alt and alt.lower() != en.lower():
         jobs += [
-            s_serper(f"{alt}{wm} results fixtures", "us", "en"),
+            s_serper(f"{alt}{wm} {sp_en} results", "us", "en"),
             s_rss(bnews_url(alt, "en")),
         ]
     res = await asyncio.gather(*jobs, return_exceptions=True)
@@ -840,11 +936,11 @@ async def gather_team(t, league, sport):
         if rel(f, t["vars"]) and sport_ok(f, sport) and not is_tip(f)
     ]
     uniq = dedupe(good, 40)
-    uniq.sort(key=lambda f: not is_fact(f))
-    return uniq[:12]
+    uniq.sort(key=lambda f: not is_fact(f, sport))
+    return uniq[:20]
 
 
-async def gather_pair(t1, t2, league, sport):
+async def gather_pair(t1, t2, league):
     jobs = []
     if t1["ru"] and t2["ru"]:
         a, b = t1["ru"], t2["ru"]
@@ -869,9 +965,8 @@ async def gather_pair(t1, t2, league, sport):
     keep = [
         f for f in frags
         if both_in_text(f, t1["vars"], t2["vars"])
-        and sport_ok(f, sport)
     ]
-    return dedupe(keep, 16)
+    return dedupe(keep, 20)
 
 
 def pick_date(frags, today, need=2):
@@ -909,14 +1004,29 @@ IDENT_PROMPT = (
     "Определи, указаны ли две реальные команды или спортсмена, "
     "которые могут играть друг против друга.\n"
     "Верни ТОЛЬКО JSON: "
-    '{"status":"OK","team1":"","team2":"","sport":"","reason":""}\n'
+    '{"status":"OK","team1":"","team2":"","sport":"",'
+    '"ambiguous":false}\n'
     "status: OK или FAKE. FAKE, если это не спорт, названия "
     "бессмысленны или выдуманы, или команд меньше двух.\n"
     "sport: football, hockey, volleyball, esports, basketball, "
     "tennis, mma или other.\n"
+    "ambiguous: true, только если в названиях нет клуба или "
+    "фамилии, а только город, штат или страна, и вид спорта "
+    "нельзя определить однозначно (например Кливленд - Индиана). "
+    "Для известных клубов и спортсменов false.\n"
     "Пометку (ж) у женских команд сохрани. Названия оставь как у "
     "пользователя, исправь только очевидные опечатки."
 )
+
+LENIENT_ADD = (
+    "\nВАЖНО: названия могут быть малоизвестными (корейские, "
+    "китайские, японские клубы, женские лиги, киберспорт). "
+    "Отвечай FAKE только если запрос явно не про спорт: "
+    "приветствие, бессмыслица, оскорбление. Если запрос похож на "
+    "«Команда 1 - Команда 2», отвечай OK."
+)
+
+SEP_RE = re.compile(r"\s[-–—]\s|\bvs\.?\b|\sпротив\s", re.I)
 
 EN_PROMPT = (
     "Дай английские названия для поиска в зарубежных источниках.\n"
@@ -933,37 +1043,56 @@ EN_PROMPT = (
 )
 
 
-async def identify_teams(text, hint):
+async def ask_ident(text, hint, lenient):
     hint_ru = SPORTS[hint][1] if hint in SPORTS else "не указана"
+    prompt = IDENT_PROMPT + (LENIENT_ADD if lenient else "")
+    out = await llm(
+        [
+            {"role": "system", "content": prompt},
+            {
+                "role": "user",
+                "content": f"Подсказка по виду спорта: {hint_ru}\n"
+                f"Запрос: {text}",
+            },
+        ],
+        250,
+    )
+    log.info(
+        "ident raw (lenient=%s): %s",
+        lenient, out[:200].replace("\n", " "),
+    )
+    return jparse(out)
+
+
+async def identify_teams(text, hint):
     try:
-        out = await llm(
-            [
-                {"role": "system", "content": IDENT_PROMPT},
-                {
-                    "role": "user",
-                    "content": f"Подсказка по виду спорта: {hint_ru}\n"
-                    f"Запрос: {text}",
-                },
-            ],
-            250,
-        )
+        j = await ask_ident(text, hint, False)
+        st0 = str(j.get("status", "")).upper()
+        if st0 != "OK" and SEP_RE.search(text):
+            j2 = await ask_ident(text, hint, True)
+            if str(j2.get("status", "")).upper() == "OK":
+                j = j2
     except Exception:
         return {"status": "ERROR"}
-    j = jparse(out)
+    if not j:
+        return {"status": "ERROR"}
     st = str(j.get("status", "")).upper()
     t1 = str(j.get("team1", "")).strip()
     t2 = str(j.get("team2", "")).strip()
     sport = str(j.get("sport", "")).lower().strip()
+    amb = str(j.get("ambiguous", "")).lower() in ("true", "1", "yes")
     if st != "OK" or not t1 or not t2:
         return {"status": "FAKE"}
     if norm_name(t1) == norm_name(t2):
         return {"status": "FAKE"}
-    if sport not in SPORTS:
-        if hint in SPORTS:
-            sport = hint
-        else:
-            return {"status": "UNSUPPORTED"}
-    return {"status": "OK", "t1": t1, "t2": t2, "sport": sport}
+    if hint in SPORTS:
+        sport = hint
+    elif sport not in SPORTS:
+        return {"status": "UNSUPPORTED"}
+    return {
+        "status": "OK", "t1": t1, "t2": t2,
+        "sport": sport, "amb": amb,
+    }
 
 
 async def english_names(t1, t2, sport):
@@ -1266,6 +1395,10 @@ async def process_request(text, hint, uid):
         return MSG_UNSUPPORTED, False
     n1, n2, sport = ident["t1"], ident["t2"], ident["sport"]
 
+    if not hint and ident.get("amb"):
+        PENDING[uid] = {"text": text, "suggest": ""}
+        return ASK, False
+
     if fixed_date:
         if fixed_date < today:
             return (
@@ -1287,15 +1420,15 @@ async def process_request(text, hint, uid):
 
     names_key = "|".join(sorted([norm_name(n1), norm_name(n2)]))
     dkey = fixed_date.isoformat() if fixed_date else "auto"
-    key = f"{BOT_VERSION}|{names_key}|{dkey}"
+    key = f"{BOT_VERSION}|{sport}|{names_key}|{dkey}"
     today_s = today.isoformat()
     cached = get_cache(key, today_s)
     if cached:
         log.info("cache hit %s", key[:70])
-        lv = re.search(r"Полнота данных:\s*([^\n]+)", cached)
+        lv = re.search(r"Полнота данных:\s*([^\n(]+)", cached)
         save_forecast(
             uid, f"{n1} — {n2} (кэш)", dkey, cached,
-            lv.group(1) if lv else "",
+            lv.group(1).strip() if lv else "",
         )
         return cached, True
 
@@ -1303,26 +1436,43 @@ async def process_request(text, hint, uid):
     T1 = build_team(n1, en1, alt1)
     T2 = build_team(n2, en2, alt2)
     log.info(
-        "resolve %s | %s (en/alt %s/%s | %s/%s) league=%s",
-        n1, n2, T1["en"], T1["alt"], T2["en"], T2["alt"], league,
+        "resolve %s | %s sport=%s (en/alt %s/%s | %s/%s) league=%s",
+        n1, n2, sport, T1["en"], T1["alt"], T2["en"], T2["alt"],
+        league,
     )
 
-    f1, f2, fp_all = await asyncio.gather(
+    f1_all, f2_all, fp_raw = await asyncio.gather(
         gather_team(T1, league, sport),
         gather_team(T2, league, sport),
-        gather_pair(T1, T2, league, sport),
+        gather_pair(T1, T2, league),
     )
-    fp = [f for f in fp_all if not is_tip(f)]
-    fp.sort(key=lambda f: not is_fact(f))
-    fp = fp[:8]
-    LAST.update(title=f"{n1} — {n2}", t1=f1, t2=f2, pair=fp_all)
 
-    r1 = sum(1 for f in f1 if is_fact(f))
-    r2 = sum(1 for f in f2 if is_fact(f))
-    rp = sum(1 for f in fp if is_fact(f))
+    if not hint:
+        hits = sport_hits(fp_raw)
+        others = [(n, k) for k, n in hits.items() if k != sport]
+        if hits.get(sport, 0) == 0 and others:
+            top = max(others)[1]
+            log.info("sport conflict: guessed %s, data says %s",
+                     sport, top)
+            PENDING[uid] = {"text": text, "suggest": top}
+            return ASK, False
+
+    fp_all = [f for f in fp_raw if sport_ok(f, sport)]
+    f1 = [f for f in f1_all if is_fact(f, sport)][:8]
+    f2 = [f for f in f2_all if is_fact(f, sport)][:8]
+    fp = [f for f in fp_all if not is_tip(f)]
+    fp.sort(key=lambda f: not has_result(f))
+    fp = fp[:8]
+    LAST.update(
+        title=f"{n1} — {n2}", sport=sport,
+        t1=f1_all, t2=f2_all, pair=fp_all,
+    )
+
+    r1, r2 = len(f1), len(f2)
+    rp = sum(1 for f in fp if has_result(f))
     log.info(
-        "data t1=%d(%d) t2=%d(%d) pair=%d(%d) [всего(результатов)]",
-        len(f1), r1, len(f2), r2, len(fp), rp,
+        "data facts t1=%d/%d t2=%d/%d pair=%d/%d [факты/всего]",
+        r1, len(f1_all), r2, len(f2_all), rp, len(fp_all),
     )
 
     level = data_level(r1, r2, rp)
@@ -1333,11 +1483,14 @@ async def process_request(text, hint, uid):
             msg += admin_tip
         return msg, False
     if level == "нет данных по команде":
-        miss = T1["name"] if r1 == 0 else T2["name"]
+        miss = ", ".join(
+            n for n, r in ((T1["name"], r1), (T2["name"], r2))
+            if r == 0
+        )
         msg = (
-            f"📭 По команде «{miss}» не нашёл результатов матчей, "
-            "анализ был бы однобоким.\nПопробуйте написать название "
-            "иначе или по-английски.\nЗапрос не списан."
+            f"📭 Не нашёл результатов матчей: «{miss}». Анализ был "
+            "бы однобоким.\nПопробуйте написать полное название "
+            "клуба.\nЗапрос не списан."
         )
         if is_admin(uid):
             msg += admin_tip
@@ -1397,7 +1550,7 @@ async def process_request(text, hint, uid):
         tags.get(dtag, ""),
         tline,
         f"{icon} Дисциплина: {sport_ru}",
-        f"📡 Полнота данных: {level}",
+        f"📡 Полнота данных: {level} (результатов: {r1} и {r2})",
         warn,
         LINE,
     ]
@@ -1426,6 +1579,17 @@ def main_kb():
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
+def ask_kb():
+    btns = [
+        InlineKeyboardButton(
+            text=f"{v[0]} {v[1]}", callback_data=f"sp_{k}"
+        )
+        for k, v in SPORTS.items()
+    ]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def send_long(m, text):
     while text:
         chunk = text[:4000]
@@ -1435,6 +1599,49 @@ async def send_long(m, text):
                 chunk = chunk[:cut]
         await m.answer(chunk)
         text = text[len(chunk):].lstrip("\n")
+
+
+async def run_request(msg, uid, text, hint):
+    if uid in BUSY:
+        await msg.answer("⏳ Предыдущий запрос ещё обрабатывается.")
+        return
+    BUSY.add(uid)
+    wait = await msg.answer("🔎 Собираю данные, до минуты...")
+    out, charged = "", False
+    try:
+        out, charged = await asyncio.wait_for(
+            process_request(text, hint, uid), 150
+        )
+    except Exception:
+        log.exception("process_request crashed")
+        out = "⚠️ Что-то пошло не так. Запрос не списан."
+        charged = False
+    finally:
+        BUSY.discard(uid)
+    try:
+        await wait.delete()
+    except Exception:
+        pass
+    if out == ASK:
+        sg = PENDING.get(uid, {}).get("suggest")
+        if sg:
+            head = (
+                f"🤔 По найденным данным это похоже на "
+                f"{SPORTS[sg][0]} {SPORTS[sg][1]}."
+            )
+        else:
+            head = "🤔 По названиям не могу точно понять вид спорта."
+        await msg.answer(
+            head + "\nВыберите вид спорта, и я продолжу. "
+            "Запрос не списан.\n"
+            "💡 Для точности пишите полные названия клубов.",
+            reply_markup=ask_kb(),
+        )
+        return
+    if charged:
+        spend(uid)
+        out += "\n" + footer(uid)
+    await send_long(msg, out)
 
 
 @dp.message(CommandStart())
@@ -1452,9 +1659,19 @@ async def cmd_version(m: types.Message):
     )
 
 
+@dp.message(Command("myid"))
+async def cmd_myid(m: types.Message):
+    await m.answer(f"Ваш Telegram ID: {m.from_user.id}")
+
+
 @dp.message(Command("setadmin"))
 async def cmd_setadmin(m: types.Message):
     uid = m.from_user.id
+    if os.getenv("ADMIN_ID"):
+        await m.answer(
+            "Владелец задан переменной ADMIN_ID на хостинге."
+        )
+        return
     adm = get_config("admin_id")
     if not adm or adm == str(uid):
         set_config("admin_id", str(uid))
@@ -1492,6 +1709,7 @@ async def cmd_give(m: types.Message):
         await bot.send_message(uid, f"🎁 Вам начислено запросов: {n}")
     except Exception:
         pass
+    asyncio.ensure_future(send_backup("начисление"))
 
 
 @dp.message(Command("stats"))
@@ -1502,6 +1720,13 @@ async def cmd_stats(m: types.Message):
         await m.answer(db_report())
     except Exception as e:
         await m.answer(f"Ошибка статистики: {e!r}")
+
+
+@dp.message(Command("backup"))
+async def cmd_backup(m: types.Message):
+    if not is_admin(m.from_user.id):
+        return
+    await send_backup("по запросу")
 
 
 @dp.message(Command("history"))
@@ -1535,22 +1760,23 @@ async def cmd_frags(m: types.Message):
     if not LAST["title"]:
         await m.answer("Пока нет данных. Сделайте запрос матча.")
         return
-    out = [f"🔬 Последний поиск: {LAST['title']}"]
+    sport = LAST["sport"]
+    out = [f"🔬 Последний поиск: {LAST['title']} ({sport})"]
     labels = (
         ("t1", "Команда 1"), ("t2", "Команда 2"), ("pair", "Пара"),
     )
     for k, label in labels:
         items = LAST[k]
         out.append(f"\n{label}: {len(items)}")
-        for f in items[:6]:
-            if is_fact(f):
+        for f in items[:8]:
+            if is_fact(f, sport):
                 mark = "✅"
             elif is_tip(f):
                 mark = "🎲"
             else:
                 mark = "•"
             out.append(f"{mark} {f[:160]}")
-    out.append("\n✅ результат, 🎲 прогноз, • прочее")
+    out.append("\n✅ результат вида спорта, 🎲 прогноз, • прочее")
     await send_long(m, "\n".join(out))
 
 
@@ -1646,7 +1872,10 @@ async def cb_pack(c: types.CallbackQuery):
     except Exception:
         await c.answer("Пакет не найден")
         return
-    card = get_config("card") or "реквизиты ещё не заданы"
+    card = (
+        get_config("card") or os.getenv("CARD_INFO")
+        or "реквизиты ещё не заданы"
+    )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text=f"⭐ Оплатить Stars ({stars})",
@@ -1701,6 +1930,7 @@ async def on_paid_stars(m: types.Message):
         add_balance(m.from_user.id, n)
         await m.answer(f"✅ Оплата получена. Начислено запросов: {n}")
         log.info("stars payment: uid=%s pack=%s", m.from_user.id, n)
+        asyncio.ensure_future(send_backup("оплата Stars"))
 
 
 @dp.callback_query(F.data.startswith("paid_"))
@@ -1711,7 +1941,7 @@ async def cb_paid(c: types.CallbackQuery):
     except Exception:
         await c.answer("Пакет не найден")
         return
-    adm = get_config("admin_id")
+    adm = admin_id()
     if not adm:
         await c.answer("Владелец не назначен")
         return
@@ -1752,6 +1982,7 @@ async def cb_appr(c: types.CallbackQuery):
     except Exception:
         pass
     await c.answer()
+    asyncio.ensure_future(send_backup("подтверждена оплата"))
 
 
 @dp.callback_query(F.data.startswith("rejc_"))
@@ -1774,6 +2005,18 @@ async def cb_rejc(c: types.CallbackQuery):
     await c.answer()
 
 
+@dp.callback_query(F.data.startswith("sp_"))
+async def cb_sport(c: types.CallbackQuery):
+    key = c.data[3:]
+    uid = c.from_user.id
+    p = PENDING.pop(uid, None)
+    if key not in SPORTS or not p:
+        await c.answer("Запрос устарел, отправьте матч заново")
+        return
+    await c.answer()
+    await run_request(c.message, uid, p["text"], key)
+
+
 @dp.message(F.text.in_(list(SPORT_BTNS)))
 async def btn_sport(m: types.Message):
     uid = m.from_user.id
@@ -1794,31 +2037,40 @@ async def on_unknown_cmd(m: types.Message):
 async def on_text(m: types.Message):
     uid = m.from_user.id
     ensure_user(uid)
-    if uid in BUSY:
-        await m.answer("⏳ Предыдущий запрос ещё обрабатывается.")
+    hint = HINTS.pop(uid, "")
+    await run_request(m, uid, m.text, hint)
+
+
+@dp.message(F.document)
+async def on_document(m: types.Message):
+    if not is_admin(m.from_user.id):
+        await m.answer("Пришлите матч текстом или ссылкой.")
         return
-    BUSY.add(uid)
-    wait = await m.answer("🔎 Собираю данные, до минуты...")
-    text, charged = "", False
-    try:
-        hint = HINTS.pop(uid, "")
-        text, charged = await asyncio.wait_for(
-            process_request(m.text, hint, uid), 150
+    doc = m.document
+    name = (doc.file_name or "").lower()
+    if not name.endswith(".db"):
+        await m.answer(
+            "Для восстановления пришлите файл .db из копии БД."
         )
-    except Exception:
-        log.exception("process_request crashed")
-        text = "⚠️ Что-то пошло не так. Запрос не списан."
-        charged = False
-    finally:
-        BUSY.discard(uid)
+        return
+    tmp = os.path.join(tempfile.gettempdir(), "bot_restore.db")
     try:
-        await wait.delete()
-    except Exception:
-        pass
-    if charged:
-        spend(uid)
-        text += "\n" + footer(uid)
-    await send_long(m, text)
+        await bot.download(doc, destination=tmp)
+        con = sqlite3.connect(tmp)
+        try:
+            n = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        finally:
+            con.close()
+    except Exception as e:
+        await m.answer(f"Файл не похож на копию БД: {e!r}")
+        return
+    try:
+        shutil.copyfile(tmp, DB_PATH)
+        init_db()
+    except Exception as e:
+        await m.answer(f"Не удалось восстановить: {e!r}")
+        return
+    await m.answer(f"✅ БД восстановлена. Пользователей: {n}")
 
 
 @dp.message()
