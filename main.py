@@ -29,11 +29,12 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
 
-BOT_VERSION = "2026-11-28-r4"
+BOT_VERSION = "2026-11-28-r5"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+SERPER_API_KEY = os.getenv("SERPER_API_KEY")
 
 groq_client = Groq(api_key=GROQ_API_KEY, http_client=httpx.Client())
 tavily = None
@@ -55,6 +56,11 @@ UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                   "AppleWebKit/537.36 Chrome/120 Safari/537.36",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+}
+API_UA = {
+    "User-Agent": "YourAnalysisBot/1.0 "
+                  "(Telegram sports analytics bot)",
+    "Accept": "application/json",
 }
 BK_DOMAINS = [
     "pari.ru", "winline.ru", "fon.bet", "betboom.ru",
@@ -480,6 +486,30 @@ def merge(results):
     return out
 
 
+def http_json(url, key, params=None, headers=None,
+              method="get", payload=None):
+    """JSON-запрос с понятной записью ошибки в SRC_ERR."""
+    try:
+        if method == "post":
+            r = httpx.post(url, json=payload, headers=headers,
+                           timeout=12)
+        else:
+            r = httpx.get(url, params=params, headers=headers,
+                          timeout=12, follow_redirects=True)
+    except Exception as e:
+        SRC_ERR[key] = "сеть: " + str(e)[:80]
+        return None
+    if r.status_code != 200:
+        SRC_ERR[key] = "HTTP %s %s" % (
+            r.status_code, clean(r.text)[:60])
+        return None
+    try:
+        return r.json()
+    except Exception:
+        SRC_ERR[key] = "не JSON: " + clean(r.text)[:60]
+        return None
+
+
 def tavily_search(query, domains=None):
     if not tavily:
         SRC_ERR["tavily"] = "нет клиента/ключа"
@@ -498,6 +528,38 @@ def tavily_search(query, domains=None):
         SRC_ERR["tavily"] = str(e)[:90]
         log.warning("Tavily: %s", e)
         return []
+
+
+def serper_search(query, gl="us", hl="en"):
+    if not SERPER_API_KEY:
+        SRC_ERR["serper"] = "нет SERPER_API_KEY"
+        return []
+    data = http_json(
+        "https://google.serper.dev/search", "serper",
+        headers={"X-API-KEY": SERPER_API_KEY,
+                 "Content-Type": "application/json"},
+        method="post",
+        payload={"q": query, "gl": gl, "hl": hl, "num": 8})
+    if not data:
+        return []
+    out = []
+    for r in (data.get("organic") or [])[:8]:
+        out.append(clean("%s. %s %s" % (
+            r.get("title", ""), r.get("snippet", ""),
+            r.get("date", ""))))
+    SRC_ERR["serper"] = "ok" if out else "пусто"
+    return out
+
+
+def parse_rss(content):
+    out = []
+    root = ET.fromstring(content)
+    for item in root.iter("item"):
+        title = item.findtext("title") or ""
+        desc = html.unescape(item.findtext("description") or "")
+        desc = re.sub(r"<[^>]+>", " ", desc)
+        out.append(clean(title + ". " + desc))
+    return out
 
 
 def rss_search(query, lang="ru"):
@@ -521,17 +583,28 @@ def rss_search(query, lang="ru"):
             if r.status_code != 200:
                 errs.append("HTTP %s" % r.status_code)
                 continue
-            root = ET.fromstring(r.content)
-            for item in root.iter("item"):
-                title = item.findtext("title") or ""
-                desc = html.unescape(
-                    item.findtext("description") or "")
-                desc = re.sub(r"<[^>]+>", " ", desc)
-                out.append(clean(title + ". " + desc))
+            out += parse_rss(r.content)
         except Exception as e:
             errs.append(str(e)[:50])
     SRC_ERR[key] = "ok" if out else "; ".join(errs) or "пусто"
     return out[:14]
+
+
+def bing_web(query):
+    url = ("https://www.bing.com/search?q=" + quote(query)
+           + "&format=rss&count=10")
+    try:
+        r = httpx.get(url, headers=UA, timeout=10,
+                      follow_redirects=True)
+        if r.status_code != 200:
+            SRC_ERR["bing_web"] = "HTTP %s" % r.status_code
+            return []
+        out = parse_rss(r.content)
+        SRC_ERR["bing_web"] = "ok" if out else "пусто"
+        return out[:10]
+    except Exception as e:
+        SRC_ERR["bing_web"] = str(e)[:80]
+        return []
 
 
 def wiki_search(query, lang="en"):
@@ -542,18 +615,16 @@ def wiki_search(query, lang="en"):
         "prop": "extracts", "exintro": 1, "explaintext": 1,
         "exchars": 700, "format": "json",
     }
-    try:
-        r = httpx.get(url, params=params, headers=UA,
-                      timeout=10)
-        pages = r.json().get("query", {}).get("pages", {})
-        out = [clean(p.get("title", "") + ". "
-                     + p.get("extract", ""))
-               for p in pages.values()]
-        SRC_ERR["wiki"] = "ok" if out else "пусто"
-        return out
-    except Exception as e:
-        SRC_ERR["wiki"] = str(e)[:90]
+    data = http_json(url, "wiki", params=params,
+                     headers=API_UA)
+    if not data:
         return []
+    pages = (data.get("query") or {}).get("pages") or {}
+    out = [clean(p.get("title", "") + ". "
+                 + p.get("extract", ""))
+           for p in pages.values()]
+    SRC_ERR["wiki"] = "ok" if out else "пусто"
+    return out
 
 
 SDB = "https://www.thesportsdb.com/api/v1/json/3/"
@@ -561,59 +632,33 @@ SDB = "https://www.thesportsdb.com/api/v1/json/3/"
 
 def sportsdb(name):
     out = []
-    try:
-        r = httpx.get(SDB + "searchteams.php",
-                      params={"t": name}, timeout=10)
-        teams = (r.json() or {}).get("teams") or []
-        if not teams:
-            SRC_ERR["sportsdb"] = "ok, 0 команд"
-            return []
-        tm = teams[0]
-        desc = clean(tm.get("strDescriptionEN") or "")[:350]
-        out.append("%s (%s, %s). %s" % (
-            tm.get("strTeam"), tm.get("strLeague"),
-            tm.get("strCountry"), desc))
-        r2 = httpx.get(SDB + "eventslast.php",
-                       params={"id": tm.get("idTeam")},
-                       timeout=10)
-        evs = (r2.json() or {}).get("results") or []
-        rows = []
-        for e in evs[:5]:
-            rows.append("%s %s %s-%s" % (
-                e.get("dateEvent"), e.get("strEvent"),
-                e.get("intHomeScore"), e.get("intAwayScore")))
-        if rows:
-            out.append("Last matches of %s: %s" % (
-                tm.get("strTeam"), "; ".join(rows)))
-        SRC_ERR["sportsdb"] = "ok"
-    except Exception as e:
-        SRC_ERR["sportsdb"] = str(e)[:90]
-    return out
-
-
-def ddg_search(query):
-    try:
-        r = httpx.post("https://html.duckduckgo.com/html/",
-                       data={"q": query}, headers=UA,
-                       timeout=12, follow_redirects=True)
-        if r.status_code != 200:
-            SRC_ERR["ddg"] = "HTTP %s" % r.status_code
-            return []
-        titles = re.findall(
-            r'class="result__a"[^>]*>(.*?)</a>', r.text, re.S)
-        snips = re.findall(
-            r'class="result__snippet"[^>]*>(.*?)</a>',
-            r.text, re.S)
-        out = []
-        for i, s in enumerate(snips[:8]):
-            t = titles[i] if i < len(titles) else ""
-            txt = re.sub(r"<[^>]+>", " ", t + ". " + s)
-            out.append(clean(html.unescape(txt)))
-        SRC_ERR["ddg"] = "ok" if out else "пусто"
-        return out
-    except Exception as e:
-        SRC_ERR["ddg"] = str(e)[:90]
+    data = http_json(SDB + "searchteams.php", "sportsdb",
+                     params={"t": name}, headers=API_UA)
+    if data is None:
         return []
+    teams = data.get("teams") or []
+    if not teams:
+        SRC_ERR["sportsdb"] = "ok, 0 команд"
+        return []
+    tm = teams[0]
+    desc = clean(tm.get("strDescriptionEN") or "")[:350]
+    out.append("%s (%s, %s). %s" % (
+        tm.get("strTeam"), tm.get("strLeague"),
+        tm.get("strCountry"), desc))
+    d2 = http_json(SDB + "eventslast.php", "sportsdb",
+                   params={"id": tm.get("idTeam")},
+                   headers=API_UA)
+    evs = ((d2 or {}).get("results")) or []
+    rows = []
+    for e in evs[:5]:
+        rows.append("%s %s %s-%s" % (
+            e.get("dateEvent"), e.get("strEvent"),
+            e.get("intHomeScore"), e.get("intAwayScore")))
+    if rows:
+        out.append("Last matches of %s: %s" % (
+            tm.get("strTeam"), "; ".join(rows)))
+    SRC_ERR["sportsdb"] = "ok"
+    return out
 
 
 async def english_names(t1, t2, sport):
@@ -646,15 +691,19 @@ async def gather_team(ru, en, sport, women):
         asyncio.to_thread(sportsdb, eb),
         asyncio.to_thread(wiki_search, eb + " " + sp, "en"),
         asyncio.to_thread(
+            serper_search,
+            eb + w + " " + sp + " recent results form"),
+        asyncio.to_thread(
+            serper_search,
+            rb + wr + " " + sport + " последние матчи",
+            "ru", "ru"),
+        asyncio.to_thread(
             tavily_search,
-            eb + w + " " + sp + " recent results form injuries",
+            eb + w + " " + sp + " recent results injuries",
             INTL_DOMAINS),
         asyncio.to_thread(
-            ddg_search, eb + w + " " + sp + " results"),
+            bing_web, eb + w + " " + sp + " results"),
         asyncio.to_thread(rss_search, eb + w + " " + sp, "en"),
-        asyncio.to_thread(
-            tavily_search,
-            rb + wr + " " + sport + " последние матчи"),
         asyncio.to_thread(
             rss_search, rb + wr + " " + sport, "ru"),
     ]
@@ -669,20 +718,24 @@ async def gather_pair(t1, t2, e1, e2, sport, women):
     w = " women" if women else ""
     jobs = [
         asyncio.to_thread(
+            serper_search,
+            b1 + " vs " + b2 + w + " " + sp
+            + " head to head preview"),
+        asyncio.to_thread(
+            serper_search,
+            r1 + " " + r2 + " расписание матч дата",
+            "ru", "ru"),
+        asyncio.to_thread(
             tavily_search,
             r1 + " " + r2 + " расписание матч дата начала",
             BK_DOMAINS),
         asyncio.to_thread(
             tavily_search,
             b1 + " vs " + b2 + w + " " + sp
-            + " prediction h2h preview",
+            + " prediction h2h",
             INTL_DOMAINS),
         asyncio.to_thread(
-            ddg_search,
-            b1 + " vs " + b2 + w + " " + sp
-            + " head to head"),
-        asyncio.to_thread(
-            ddg_search, r1 + " " + r2 + " прогноз"),
+            bing_web, b1 + " vs " + b2 + w + " " + sp),
         asyncio.to_thread(
             rss_search, b1 + " " + b2 + w + " " + sp, "en"),
         asyncio.to_thread(
@@ -1169,16 +1222,18 @@ async def cmd_version(message: Message):
 @dp.message(Command("diag"))
 async def cmd_diag(message: Message):
     if not is_admin(message.from_user.id):
+        await message.answer("Команда только для владельца.")
         return
     await message.answer("⏳ Проверяю источники...")
     q = "Real Madrid Barcelona football"
     tests = [
+        ("serper", serper_search, (q,)),
         ("tavily", tavily_search, (q, INTL_DOMAINS)),
         ("rss_ru", rss_search, ("Реал Мадрид Барселона", "ru")),
         ("rss_en", rss_search, (q, "en")),
+        ("bing_web", bing_web, (q,)),
         ("wiki", wiki_search, (q, "en")),
         ("sportsdb", sportsdb, ("Barcelona",)),
-        ("ddg", ddg_search, (q,)),
     ]
     lines = []
     for name, fn, args in tests:
@@ -1192,25 +1247,34 @@ async def cmd_diag(message: Message):
             mark, name, len(res), SRC_ERR.get(name, "")))
     page = await fetch_page_text("https://www.pari.ru/")
     lines.append("🔗 страница pari.ru: %d симв." % len(page))
-    await message.answer("🔧 Диагностика:\n" + "\n".join(lines))
+    await message.answer("🔧 Диагностика (%s):\n%s"
+                         % (BOT_VERSION, "\n".join(lines)))
 
 
 @dp.message(Command("history"))
 async def cmd_history(message: Message):
     if not is_admin(message.from_user.id):
+        await message.answer(
+            "Команда только для владельца. Ваш ID: %s"
+            % message.from_user.id)
         return
-    rows = db_exec(
-        "SELECT created, match, mdate, bet, level "
-        "FROM predictions ORDER BY rowid DESC LIMIT 15",
-        fetch="all") or []
-    if not rows:
-        await message.answer("Прогнозов пока нет.")
-        return
-    out = ["📒 Последние прогнозы:"]
-    for c, mt, md, bet, lv in rows:
-        out.append("%s | %s | %s\n  ➜ %s (%s)"
-                   % (c, mt, md, bet, lv))
-    await send_long(message, "\n".join(out))
+    try:
+        rows = db_exec(
+            "SELECT created, match, mdate, bet, level "
+            "FROM predictions ORDER BY rowid DESC LIMIT 15",
+            fetch="all") or []
+        if not rows:
+            await message.answer("Прогнозов пока нет.")
+            return
+        out = ["📒 Последние прогнозы:"]
+        for c, mt, md, bet, lv in rows:
+            out.append("%s | %s | %s\n  ➜ %s (%s)"
+                       % (c, mt, md, bet, lv))
+        await send_long(message, "\n".join(out))
+    except Exception as e:
+        log.exception("history: %s", e)
+        await message.answer("Ошибка /history: %s"
+                             % str(e)[:200])
 
 
 @dp.message(F.text == "👤 Мой баланс")
@@ -1415,6 +1479,9 @@ async def handle_text(message: Message):
     uid = message.from_user.id
     text = message.text.strip()
     if text.startswith("/"):
+        await message.answer(
+            "Неизвестная команда. Отправьте матч текстом: "
+            "Команда1 - Команда2")
         return
     ensure_user(uid)
     has_link = bool(URL_RE.search(text))
