@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from urllib.parse import quote
 import httpx
 from dotenv import load_dotenv
@@ -22,7 +22,7 @@ from aiogram.types import (
     LabeledPrice, FSInputFile,
     BotCommand, BotCommandScopeChat, BotCommandScopeDefault,
 )
-BOT_VERSION = "2026-12-01-r10"
+BOT_VERSION = "2026-12-02-r11"
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -123,6 +123,8 @@ WELCOME = (
     "и я не вижу команды, напишите их рядом со ссылкой.\n"
     "4) Пишите полные названия клубов, например: "
     "Кливленд Кавальерс - Индиана Пэйсерс.\n\n"
+    "В каждом прогнозе указана уверенность: чем меньше данных "
+    "нашлось, тем осторожнее вывод.\n\n"
     "Виды спорта: футбол, хоккей, волейбол, киберспорт, "
     "баскетбол, теннис, ММА.\n"
     "🎁 2 бесплатных запроса новым пользователям.\n"
@@ -436,6 +438,29 @@ def strip_md(s):
     s = re.sub(r"`+", "", s)
     s = re.sub(r"(?m)^\s*#{1,6}\s*", "", s)
     return s
+DIFF_RE = re.compile(
+    r"[,;]?\s*разниц\w*\s+(?:забит\w+\s+|пропущен\w+\s+)?"
+    r"(?:очк\w*|мяч\w*|шайб\w*|голов\w*)[^;.\n]*",
+    re.I,
+)
+def strip_diff(s):
+    return DIFF_RE.sub("", s)
+CONF = {
+    "высокая": "умеренная (по новостным данным)",
+    "средняя": "низкая (данных немного)",
+    "низкая": "очень низкая (данных мало)",
+}
+def add_confidence(body, level):
+    body = re.sub(r"(?m)^\s*📶[^\n]*\n?", "", body)
+    line = "📶 Уверенность: " + CONF.get(level, "низкая")
+    new, n = re.subn(
+        r"(✅\s*Основная ставка:[^\n]*)",
+        lambda m: m.group(1) + "\n" + line,
+        body, count=1,
+    )
+    if n == 0:
+        new = body.rstrip() + "\n" + line
+    return new
 # ---------------------------------------------------------------
 # Даты и время
 # ---------------------------------------------------------------
@@ -664,6 +689,18 @@ RESULT_RE = re.compile(
     r"одолел|ничь|выиграл|вничью|переиграл",
     re.I,
 )
+NOT_REAL_RE = re.compile(
+    r"summer league|летн\w+ лиг|pre-?season|предсезон"
+    r"|friendl(?:y|ies)|товарищеск|exhibition|all-star"
+    r"|матч звезд",
+    re.I,
+)
+NOT_FORM_RE = re.compile(
+    r"play-?offs?|плей-?офф|semi-?finals?|полуфинал"
+    r"|quarter-?finals?|четвертьфинал|conference finals"
+    r"|nba finals|stanley cup final",
+    re.I,
+)
 SC_BEF = r"(?<![\d.:/-])"
 SC_AFT = r"(?![\d:/-]|\.\d)"
 SCORE1 = re.compile(SC_BEF + r"\d\s?[-–:]\s?\d" + SC_AFT)
@@ -673,6 +710,12 @@ SCORE3 = re.compile(
     + r"(?:\d{2,3}\s:\s\d{2,3}|\d{3}\s?:\s?\d{2,3}|\d{2}:\d{3})"
     + SC_AFT
 )
+SCORE_LIM = {
+    "football": (0, 9),
+    "hockey": (0, 12),
+    "basketball": (50, 200),
+}
+UNIT = {"football": "голов", "hockey": "голов", "basketball": "очков"}
 def is_tip(f):
     return bool(TIP_RE.search(f))
 def has_result(f):
@@ -686,6 +729,87 @@ def has_result(f):
 def is_fact(f, sport):
     own = SPORT_RE.get(sport)
     return bool(own and own.search(f)) and has_result(f)
+def too_old(f, today):
+    ds = find_dates(f, today)
+    return bool(ds) and max(ds) < today - timedelta(days=60)
+def offseason(f, sport, today):
+    if sport not in ("basketball", "hockey"):
+        return False
+    ds = find_dates(f, today)
+    return bool(ds) and all(d.month in (7, 8, 9) for d in ds)
+def fresh_key(f, today):
+    ds = find_dates(f, today)
+    return max(ds) if ds else date.min
+def score_of(f, sport, today):
+    t = strip_dates(f, today)
+    hits = []
+    for rx in (SCORE3, SCORE2, SCORE1):
+        for m in rx.finditer(t):
+            hits.append((m.start(), m.group(0)))
+    hits.sort()
+    lo, hi = SCORE_LIM.get(sport, (0, 99))
+    for _, s in hits:
+        nums = re.findall(r"\d+", s)
+        if len(nums) != 2:
+            continue
+        a, b = int(nums[0]), int(nums[1])
+        if lo <= a <= hi and lo <= b <= hi:
+            return a, b
+    return None
+def unique_matches(frags, sport, today):
+    items = sorted(
+        frags, key=lambda f: fresh_key(f, today), reverse=True
+    )
+    seen = set()
+    out = []
+    for f in items:
+        sc = score_of(f, sport, today)
+        if sc:
+            k = ("s",) + tuple(sorted(sc))
+        else:
+            k = ("t", re.sub(r"\W+", "", f.lower())[:50])
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(f)
+    return out
+def team_pool(frags_all, sport, today):
+    ok = []
+    for f in frags_all:
+        if not is_fact(f, sport):
+            continue
+        if NOT_REAL_RE.search(f) or NOT_FORM_RE.search(f):
+            continue
+        if too_old(f, today) or offseason(f, sport, today):
+            continue
+        ok.append(f)
+    return unique_matches(ok, sport, today)
+def totals_of(frags, sport, today):
+    out = []
+    for f in frags:
+        sc = score_of(f, sport, today)
+        if sc:
+            out.append(sc[0] + sc[1])
+    return out
+def stat_lines(T1, T2, f1, f2, fp_res, sport, today):
+    if sport not in UNIT:
+        return []
+    unit = UNIT[sport]
+    rows = (
+        (T1["name"], f1),
+        (T2["name"], f2),
+        ("Встречи между ними", fp_res),
+    )
+    out = []
+    for label, fr in rows:
+        t = totals_of(fr, sport, today)
+        if len(t) >= 2:
+            avg = sum(t) / len(t)
+            out.append(
+                f"• {label}: в среднем {avg:.1f} {unit} за матч "
+                f"(по {len(t)} найденным)"
+            )
+    return out
 def build_team(raw, en, alt):
     women = bool(re.search(r"\((ж|w)\)", raw.lower()))
     name = re.sub(r"\s*\((ж|w)\)\s*", " ", raw, flags=re.I).strip()
@@ -1039,27 +1163,33 @@ async def english_names(t1, t2, sport):
 SYS_ANALYST = (
     "Ты спортивный аналитик. Пиши по-русски, коротко, по делу.\n"
     "ЖЁСТКИЕ ПРАВИЛА:\n"
-    "1) Используй ТОЛЬКО факты из блоков ДАННЫЕ. Не выдумывай "
-    "счета, фамилии, травмы, даты, коэффициенты.\n"
+    "1) Используй ТОЛЬКО факты из блоков ДАННЫЕ и СТАТИСТИКА. "
+    "Не выдумывай счета, фамилии, травмы, даты, коэффициенты.\n"
     "2) Если по пункту фактов нет, пиши: нет подтверждённых данных.\n"
     "3) Каждую команду называй её русским названием из запроса. "
     "Английские названия в данных относятся к этой же команде.\n"
-    "4) Если полнота данных низкая или силы равны, основная ставка "
-    "обязательно: пропустить матч.\n"
-    "5) Ставка: победа одной из команд, тотал, фора или "
-    "пропустить матч.\n"
-    "6) Не добавляй никаких вступлений и заключений.\n"
-    "7) Не называй коэффициенты букмекеров, если их нет в данных.\n"
-    "8) Не пиши разницу очков и суммарные цифры за всю историю "
-    "встреч. Не пиши место в таблице и число матчей сезона, если "
-    "во фрагменте не сказано прямо про эту команду и этот сезон.\n"
-    "9) Если факты противоречат друг другу (например серия побед "
-    "и свежее поражение), напиши: данные противоречивы, и не "
-    "строй на них вывод.\n"
-    "10) Основная ставка должна следовать из обоснования. Если в "
-    "факторах написано про равенство сил или противоречивые "
-    "данные, ставка: пропустить матч.\n"
-    "11) Не используй символы ** и #. Пиши обычным текстом.\n"
+    "4) Перед фактом стоит дата в скобках. Свежие результаты важнее "
+    "старых. Факты с пометкой «дата не указана» подавай осторожно.\n"
+    "5) ВСЕГДА давай конкретный вероятный исход в строке «Основная "
+    "ставка»: победа одной из команд, двойной шанс, фора или тотал. "
+    "Выбери исход, за который есть больше подтверждённых фактов, "
+    "даже если перевес небольшой. Слова «пропустить матч» пиши "
+    "только если по данным нет вообще никакого перевеса.\n"
+    "6) Если данных мало, выбирай осторожные рынки (двойной шанс, "
+    "фора с плюсом, тотал) и честно пиши в обосновании, на чём "
+    "держится вывод и чего не хватает.\n"
+    "7) Тотал предлагай только на основе блока СТАТИСТИКА или "
+    "найденных счетов.\n"
+    "8) Не называй коэффициенты букмекеров, если их нет в данных.\n"
+    "9) Не пиши разницу очков или мячей и суммарные цифры за всю "
+    "историю встреч. Не пиши место в таблице и число матчей сезона, "
+    "если во фрагменте не сказано прямо про эту команду и сезон.\n"
+    "10) Если факты противоречат друг другу, напиши: данные "
+    "противоречивы, и не строй на них вывод.\n"
+    "11) Основная ставка должна следовать из обоснования.\n"
+    "12) Не пиши строку про уверенность, её добавит система.\n"
+    "13) Не используй символы ** и #. Пиши обычным текстом.\n"
+    "14) Не добавляй вступлений и заключений.\n"
     "Формат ответа строго такой:\n"
     "📊 ФОРМА СОПЕРНИКОВ:\n"
     "🔷 <команда 1>: ...\n"
@@ -1076,28 +1206,41 @@ SYS_ANALYST = (
     "🔥 Альтернатива / Тотал: ...\n"
     "💡 Обоснование: ..."
 )
-def block(frags):
+def block(frags, today):
     if not frags:
         return "- (нет данных)"
-    return "\n".join(f"- {f}" for f in frags)
+    out = []
+    for f in frags:
+        ds = find_dates(f, today)
+        tag = f"[{fmt_date(max(ds))}]" if ds else "[дата не указана]"
+        out.append(f"- {tag} {f}")
+    return "\n".join(out)
 async def generate_analysis(t1, t2, f1, f2, fp, sport, level,
-                            mdate_s, skip):
+                            mdate_s, stat, today):
     user = (
         f"МАТЧ: {t1['name']} — {t2['name']}\n"
         f"ВИД СПОРТА: {SPORTS[sport][1]}\n"
         f"ДАТА: {mdate_s}\n"
         f"ПОЛНОТА ДАННЫХ: {level}\n"
     )
-    if skip:
+    if level == "низкая":
         user += (
-            "ВАЖНО: данных мало, основная ставка обязана быть "
-            "«пропустить матч».\n"
+            "ВАЖНО: данных мало. Выбери осторожный исход и честно "
+            "напиши, что вывод слабый.\n"
         )
     user += (
-        f"\nДАННЫЕ ПО КОМАНДЕ 1 ({t1['name']}):\n{block(f1)}\n"
-        f"\nДАННЫЕ ПО КОМАНДЕ 2 ({t2['name']}):\n{block(f2)}\n"
-        f"\nДАННЫЕ О ВСТРЕЧАХ ОБЕИХ КОМАНД (H2H):\n{block(fp)}\n"
+        f"\nДАННЫЕ ПО КОМАНДЕ 1 ({t1['name']}):\n"
+        f"{block(f1, today)}\n"
+        f"\nДАННЫЕ ПО КОМАНДЕ 2 ({t2['name']}):\n"
+        f"{block(f2, today)}\n"
+        f"\nДАННЫЕ О ВСТРЕЧАХ ОБЕИХ КОМАНД (H2H):\n"
+        f"{block(fp, today)}\n"
     )
+    if stat:
+        user += (
+            "\nСТАТИСТИКА (посчитана ботом по найденным счетам):\n"
+            + "\n".join(stat) + "\n"
+        )
     body = await llm(
         [
             {"role": "system", "content": SYS_ANALYST},
@@ -1106,13 +1249,8 @@ async def generate_analysis(t1, t2, f1, f2, fp, sport, level,
         1400,
     )
     body = strip_md(body)
-    if skip:
-        body, n = re.subn(
-            r"(✅\s*Основная ставка:).*",
-            lambda mo: mo.group(1)
-            + " пропустить матч (данных мало)",
-            body,
-        )
+    body = strip_diff(body)
+    body = add_confidence(body, level)
     return body.strip()
 # ---------------------------------------------------------------
 # Фильтр текста и ссылки
@@ -1360,19 +1498,29 @@ async def process_request(text, hint, uid):
             PENDING[uid] = {"text": text, "suggest": top}
             return ASK, False
     fp_all = [f for f in fp_raw if sport_ok(f, sport)]
-    f1 = [f for f in f1_all if is_fact(f, sport)][:8]
-    f2 = [f for f in f2_all if is_fact(f, sport)][:8]
-    fp = [f for f in fp_all if not is_tip(f)]
-    fp.sort(key=lambda f: not has_result(f))
-    fp = fp[:8]
+    f1 = team_pool(f1_all, sport, today)[:8]
+    f2 = team_pool(f2_all, sport, today)[:8]
+    res_pair = [
+        f for f in fp_all
+        if has_result(f) and not is_tip(f)
+        and not NOT_REAL_RE.search(f)
+        and not offseason(f, sport, today)
+    ]
+    fp_res = unique_matches(res_pair, sport, today)[:6]
+    fp_other = [
+        f for f in fp_all
+        if not has_result(f) and not is_tip(f)
+    ][:3]
+    fp = fp_res + fp_other
     LAST.update(
         title=f"{n1} — {n2}", sport=sport,
         t1=f1_all, t2=f2_all, pair=fp_all,
     )
     r1, r2 = len(f1), len(f2)
-    rp = sum(1 for f in fp if has_result(f))
+    rp = len(fp_res)
     log.info(
-        "data facts t1=%d/%d t2=%d/%d pair=%d/%d [факты/всего]",
+        "data matches t1=%d/%d t2=%d/%d pair=%d/%d "
+        "[разные матчи/всего фрагментов]",
         r1, len(f1_all), r2, len(f2_all), rp, len(fp_all),
     )
     level = data_level(r1, r2, rp)
@@ -1388,9 +1536,9 @@ async def process_request(text, hint, uid):
             if r == 0
         )
         msg = (
-            f"📭 Не нашёл результатов матчей: «{miss}». Анализ был "
-            "бы однобоким.\nПопробуйте написать полное название "
-            "клуба.\nЗапрос не списан."
+            f"📭 Не нашёл свежих результатов матчей: «{miss}». "
+            "Анализ был бы однобоким.\nПопробуйте написать полное "
+            "название клуба.\nЗапрос не списан."
         )
         if is_admin(uid):
             msg += admin_tip
@@ -1413,11 +1561,11 @@ async def process_request(text, hint, uid):
                 "Запрос не списан.",
                 False,
             )
-    skip = level == "низкая"
     mdate_s = fmt_date(fixed_date) if fixed_date else "по линии БК"
+    stat = stat_lines(T1, T2, f1, f2, fp_res, sport, today)
     try:
         body = await generate_analysis(
-            T1, T2, f1, f2, fp, sport, level, mdate_s, skip
+            T1, T2, f1, f2, fp, sport, level, mdate_s, stat, today
         )
     except Exception:
         log.exception("generate_analysis failed")
@@ -1440,17 +1588,28 @@ async def process_request(text, hint, uid):
             "⚠️ Матч сегодня, время старта неизвестно. "
             "Если он уже идёт, анализ не нужен."
         )
+    lowwarn = ""
+    if level != "высокая":
+        lowwarn = (
+            "⚠️ Данных немного: исход — это уклон, а не уверенный "
+            "прогноз."
+        )
     icon, sport_ru = SPORTS[sport]
+    auto = "" if hint else " (определена автоматически)"
     head = [
         f"🏆 МАТЧ: {n1} — {n2}",
         f"📅 Дата: {mdate_s}",
         tags.get(dtag, ""),
         tline,
-        f"{icon} Дисциплина: {sport_ru}",
-        f"📡 Полнота данных: {level} (результатов: {r1} и {r2})",
+        f"{icon} Дисциплина: {sport_ru}{auto}",
+        f"📡 Полнота данных: {level} (разных матчей: {r1} и {r2})",
+        lowwarn,
         warn,
-        LINE,
     ]
+    if stat:
+        head.append("📈 Темп (посчитано ботом):")
+        head += stat
+    head.append(LINE)
     header = "\n".join(x for x in head if x)
     full = f"{header}\n\n{body}\n{LINE}\n{DISCLAIMER}"
     set_cache(key, full, today_s)
