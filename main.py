@@ -22,7 +22,7 @@ from aiogram.types import (
     LabeledPrice, FSInputFile,
     BotCommand, BotCommandScopeChat, BotCommandScopeDefault,
 )
-BOT_VERSION = "2026-12-02-r11"
+BOT_VERSION = "2026-12-02-r12"
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -33,6 +33,8 @@ SERPER_API_KEY = os.getenv("SERPER_API_KEY")
 DB_PATH = os.getenv("DB_PATH", "bot_database.db")
 MSK = timezone(timedelta(hours=3))
 MAX_DAYS_AHEAD = 14
+RECENT_DAYS = 75
+H2H_DAYS = 1100
 LINE = "──────────────"
 DISCLAIMER = "⚠️ Анализ — не гарантия выигрыша. 18+"
 UA = (
@@ -65,7 +67,10 @@ ASK = "__ASK_SPORT__"
 ADMIN_BTN = "🛠 Команды админа"
 TAVILY_DEAD = {"v": False}
 LAST_DB_ERROR = {"text": ""}
-LAST = {"title": "", "sport": "", "t1": [], "t2": [], "pair": []}
+LAST = {
+    "title": "", "sport": "", "t1": [], "t2": [], "pair": [],
+    "dbg": "",
+}
 # ---------------------------------------------------------------
 # Сообщения
 # ---------------------------------------------------------------
@@ -88,8 +93,8 @@ MSG_AI_DOWN = (
     "Запрос не списан."
 )
 MSG_NO_DATA = (
-    "📭 Не нашёл результатов матчей этих команд: только общие "
-    "страницы или прогнозы сайтов. Анализ был бы пустым.\n"
+    "📭 Не нашёл проверенных результатов матчей этих команд. "
+    "Анализ был бы пустым.\n"
     "Попробуйте написать полные названия клубов.\n"
     "Запрос не списан."
 )
@@ -141,8 +146,9 @@ ADMIN_HELP = (
     "/diag — проверка источников поиска (Serper, RSS, Wiki)\n"
     "/version — версия кода и дата\n\n"
     "🔬 Диагностика матча\n"
-    "/frags — что нашёл последний поиск: ✅ результаты, "
-    "🎲 прогнозы, • прочее. Если ответ слабый, смотреть сюда\n"
+    "/frags — что принял бот из последнего поиска (сверху: "
+    "принято/отброшено и почему), ниже сырые фрагменты: "
+    "✅ результаты, 🎲 прогнозы, • прочее\n"
     "/alias Ханкук = Heungkuk Pink Spiders — задать "
     "английское название команды. Без аргументов показывает "
     "список\n"
@@ -164,7 +170,7 @@ ADMIN_MENU = [
     ("admin", "Список команд админа"),
     ("stats", "Статистика и состояние БД"),
     ("history", "15 последних прогнозов"),
-    ("frags", "Что нашёл последний поиск"),
+    ("frags", "Что принял бот из поиска"),
     ("diag", "Проверка источников"),
     ("alias", "Англ. название команды"),
     ("clearcache", "Очистить кэш"),
@@ -438,13 +444,6 @@ def strip_md(s):
     s = re.sub(r"`+", "", s)
     s = re.sub(r"(?m)^\s*#{1,6}\s*", "", s)
     return s
-DIFF_RE = re.compile(
-    r"[,;]?\s*разниц\w*\s+(?:забит\w+\s+|пропущен\w+\s+)?"
-    r"(?:очк\w*|мяч\w*|шайб\w*|голов\w*)[^;.\n]*",
-    re.I,
-)
-def strip_diff(s):
-    return DIFF_RE.sub("", s)
 CONF = {
     "высокая": "умеренная (по новостным данным)",
     "средняя": "низкая (данных немного)",
@@ -461,6 +460,12 @@ def add_confidence(body, level):
     if n == 0:
         new = body.rstrip() + "\n" + line
     return new
+def put_line(body):
+    body = re.sub(r"(?m)^\s*─{5,}\s*$\n?", "", body)
+    return re.sub(
+        r"\n*(🎯)", lambda m: "\n\n" + LINE + "\n" + m.group(1),
+        body, count=1,
+    )
 # ---------------------------------------------------------------
 # Даты и время
 # ---------------------------------------------------------------
@@ -701,19 +706,33 @@ NOT_FORM_RE = re.compile(
     r"|nba finals|stanley cup final",
     re.I,
 )
+GOAL_RE = re.compile(r"\(видео\)|\(video\)|^\s*гол\s", re.I)
+NEWS_RE = re.compile(
+    r"травм|отсутств|не сыграет|дисквалиф|заболе"
+    r"|стартов\w* состав|injur|ruled out|suspend|doubtful"
+    r"|questionable|lineup|line-up|sidelined",
+    re.I,
+)
 SC_BEF = r"(?<![\d.:/-])"
 SC_AFT = r"(?![\d:/-]|\.\d)"
 SCORE1 = re.compile(SC_BEF + r"\d\s?[-–:]\s?\d" + SC_AFT)
 SCORE2 = re.compile(SC_BEF + r"\d{2,3}\s?[-–]\s?\d{2,3}" + SC_AFT)
 SCORE3 = re.compile(
     SC_BEF
-    + r"(?:\d{2,3}\s:\s\d{2,3}|\d{3}\s?:\s?\d{2,3}|\d{2}:\d{3})"
+    + r"(?:\d{1,3}\s:\s\d{1,3}|\d{3}\s?:\s?\d{2,3}|\d{2}:\d{3})"
     + SC_AFT
 )
+SCORE_ANY = re.compile(
+    SC_BEF + r"(\d{1,3})\s?[-–:]\s?(\d{1,3})" + SC_AFT
+)
+SCORED = ("football", "hockey", "basketball", "volleyball", "esports")
+OUTCOME = ("tennis", "mma")
 SCORE_LIM = {
     "football": (0, 9),
     "hockey": (0, 12),
     "basketball": (50, 200),
+    "volleyball": (0, 5),
+    "esports": (0, 30),
 }
 UNIT = {"football": "голов", "hockey": "голов", "basketball": "очков"}
 def is_tip(f):
@@ -740,76 +759,32 @@ def offseason(f, sport, today):
 def fresh_key(f, today):
     ds = find_dates(f, today)
     return max(ds) if ds else date.min
-def score_of(f, sport, today):
-    t = strip_dates(f, today)
-    hits = []
-    for rx in (SCORE3, SCORE2, SCORE1):
-        for m in rx.finditer(t):
-            hits.append((m.start(), m.group(0)))
-    hits.sort()
-    lo, hi = SCORE_LIM.get(sport, (0, 99))
-    for _, s in hits:
-        nums = re.findall(r"\d+", s)
-        if len(nums) != 2:
-            continue
-        a, b = int(nums[0]), int(nums[1])
-        if lo <= a <= hi and lo <= b <= hi:
-            return a, b
-    return None
-def unique_matches(frags, sport, today):
-    items = sorted(
-        frags, key=lambda f: fresh_key(f, today), reverse=True
-    )
-    seen = set()
+def pool_for(frags_all, sport, today):
     out = []
-    for f in items:
-        sc = score_of(f, sport, today)
-        if sc:
-            k = ("s",) + tuple(sorted(sc))
-        else:
-            k = ("t", re.sub(r"\W+", "", f.lower())[:50])
-        if k in seen:
-            continue
-        seen.add(k)
-        out.append(f)
-    return out
-def team_pool(frags_all, sport, today):
-    ok = []
     for f in frags_all:
-        if not is_fact(f, sport):
+        if is_tip(f) or GOAL_RE.search(f):
             continue
         if NOT_REAL_RE.search(f) or NOT_FORM_RE.search(f):
             continue
         if too_old(f, today) or offseason(f, sport, today):
             continue
-        ok.append(f)
-    return unique_matches(ok, sport, today)
-def totals_of(frags, sport, today):
+        if not has_result(f):
+            continue
+        out.append(f)
+    out.sort(key=lambda f: fresh_key(f, today), reverse=True)
+    return out[:12]
+def news_of(frags, today):
     out = []
     for f in frags:
-        sc = score_of(f, sport, today)
-        if sc:
-            out.append(sc[0] + sc[1])
-    return out
-def stat_lines(T1, T2, f1, f2, fp_res, sport, today):
-    if sport not in UNIT:
-        return []
-    unit = UNIT[sport]
-    rows = (
-        (T1["name"], f1),
-        (T2["name"], f2),
-        ("Встречи между ними", fp_res),
-    )
-    out = []
-    for label, fr in rows:
-        t = totals_of(fr, sport, today)
-        if len(t) >= 2:
-            avg = sum(t) / len(t)
-            out.append(
-                f"• {label}: в среднем {avg:.1f} {unit} за матч "
-                f"(по {len(t)} найденным)"
-            )
-    return out
+        if is_tip(f) or GOAL_RE.search(f) or NOT_REAL_RE.search(f):
+            continue
+        if not NEWS_RE.search(f):
+            continue
+        ds = find_dates(f, today)
+        if ds and max(ds) < today - timedelta(days=21):
+            continue
+        out.append(f[:260])
+    return out[:3]
 def build_team(raw, en, alt):
     women = bool(re.search(r"\((ж|w)\)", raw.lower()))
     name = re.sub(r"\s*\((ж|w)\)\s*", " ", raw, flags=re.I).strip()
@@ -831,6 +806,352 @@ def build_team(raw, en, alt):
         "name": raw, "ru": ru, "en": en, "alt": alt,
         "women": women, "vars": vars_,
     }
+# ---------------------------------------------------------------
+# Записи о матчах: извлечение и проверка кодом
+# ---------------------------------------------------------------
+ICON = {"W": "✅", "D": "➖", "L": "❌"}
+def opp_in(opp, f):
+    low = f.lower()
+    toks = tokens_of(opp)
+    return any(stem(t) in low for t in toks if len(t) >= 3)
+def opp_is(opp, T):
+    low = opp.lower()
+    for v in T["vars"]:
+        toks = tokens_of(v)
+        if toks and all(stem(t) in low for t in toks):
+            return True
+    return False
+def same_opp(a, b):
+    ca = bool(re.search(r"[а-яё]", a.lower()))
+    cb = bool(re.search(r"[а-яё]", b.lower()))
+    if ca != cb:
+        return True
+    sa = {stem(t) for t in tokens_of(a)}
+    sb = {stem(t) for t in tokens_of(b)}
+    return bool(sa & sb)
+def score_pairs(f, today):
+    t = strip_dates(f, today)
+    return [
+        (int(m[1]), int(m[2]), m.start())
+        for m in SCORE_ANY.finditer(t)
+    ]
+def near_pos(low, toks, s):
+    best = None
+    for t in toks:
+        k = stem(t)
+        for m in re.finditer(re.escape(k), low):
+            d = abs(m.start() - s)
+            if best is None or d < best[0]:
+                best = (d, m.start())
+    return None if best is None else best[1]
+def orient_ok(f, team, opp, gf, ga, today):
+    if gf == ga:
+        return True
+    t = strip_dates(f, today)
+    low = t.lower()
+    sc = None
+    for m in SCORE_ANY.finditer(t):
+        a, b = int(m[1]), int(m[2])
+        if (a, b) in ((gf, ga), (ga, gf)):
+            sc = (m.start(), a, b)
+            break
+    if sc is None:
+        return True
+    tt = []
+    for v in team["vars"]:
+        tt += tokens_of(v)
+    pt = near_pos(low, tt, sc[0])
+    po = near_pos(low, tokens_of(opp), sc[0])
+    if pt is None or po is None or pt == po:
+        return True
+    want = sc[1] if pt < po else sc[2]
+    return gf == want
+def rec_date(ds, f, today):
+    ds = str(ds or "").strip()
+    d = None
+    if ds and ds in f:
+        its = scan_dates(ds, today, True)
+        if its:
+            d = its[0][2]
+            has_year = bool(
+                re.search(r"\d{4}", ds)
+                or re.search(r"\d{1,2}[./]\d{1,2}[./]\d{2}\b", ds)
+            )
+            if not has_year and d > today:
+                try:
+                    d = d.replace(year=d.year - 1)
+                except ValueError:
+                    d = None
+            if d and d > today:
+                return "future"
+    if d is None:
+        alld = set(find_dates(f, today))
+        if len(alld) == 1:
+            d = next(iter(alld))
+            if d > today:
+                d = None
+    return d
+def check_record(it, frags, team, sport, today):
+    try:
+        i = int(it.get("i"))
+        gf = int(it.get("gf"))
+        ga = int(it.get("ga"))
+    except Exception:
+        return "bad_format"
+    if not 1 <= i <= len(frags):
+        return "bad_format"
+    f = frags[i - 1]
+    opp = str(it.get("opp") or "").strip()
+    res = str(it.get("res") or "").strip().upper()[:1]
+    if len(opp) < 3:
+        return "no_opp"
+    if opp_is(opp, team):
+        return "self"
+    if not opp_in(opp, f):
+        return "opp_not_in_text"
+    if sport in SCORED:
+        lo, hi = SCORE_LIM[sport]
+        if not (lo <= gf <= hi and lo <= ga <= hi):
+            return "range"
+        calc = "W" if gf > ga else ("L" if gf < ga else "D")
+        if res != calc:
+            return "res_mismatch"
+        pairs = score_pairs(f, today)
+        okp = any(
+            (a, b) in ((gf, ga), (ga, gf)) for a, b, _ in pairs
+        )
+        if not okp:
+            return "no_score_text"
+        if not RESULT_RE.search(strip_dates(f, today)):
+            if not orient_ok(f, team, opp, gf, ga, today):
+                return "orientation"
+    else:
+        if res not in ("W", "L"):
+            return "bad_format"
+        if not RESULT_RE.search(f):
+            return "no_result_word"
+        gf, ga = (1, 0) if res == "W" else (0, 1)
+    d = rec_date(it.get("date"), f, today)
+    if d == "future":
+        return "future"
+    if d and d < today - timedelta(days=H2H_DAYS):
+        return "old"
+    return {"gf": gf, "ga": ga, "res": res, "opp": opp, "date": d}
+EX_BASE = (
+    "Ты извлекаешь результаты матчей из фрагментов поиска.\n"
+    "Верни ТОЛЬКО JSON: "
+    '{"m":[{"i":1,"date":"","opp":"","gf":0,"ga":0,"res":"W"}]}\n'
+    "i — номер фрагмента. date — дата матча, скопированная из "
+    "фрагмента рядом с этим матчем, иначе пустая строка. "
+    "opp — соперник так, как написано во фрагменте. "
+    "res — W победа, D ничья, L поражение этой команды.\n"
+    "Правила: бери только итоговый счёт ЗАВЕРШЁННОГО матча. "
+    "Не бери счёт на момент гола, будущие матчи, прогнозы, "
+    "статистику сезона, суммы за много матчей. "
+    "Если во фрагменте таблица результатов, выпиши каждую строку "
+    "с этой командой. Если не уверен, пропусти. Не выдумывай.\n"
+)
+async def extract_records(frags, team, other, sport, today):
+    stats = Counter()
+    if not frags:
+        return [], stats
+    names = ", ".join(team["vars"]) or team["name"]
+    ctx = f"Команда: {names}.\n"
+    if other is not None:
+        ctx += (
+            "Нужны только матчи против: "
+            + ", ".join(other["vars"]) + ".\n"
+        )
+    if sport in OUTCOME:
+        ctx += (
+            "Счёта нет: gf=1, ga=0 при победе команды, "
+            "gf=0, ga=1 при её поражении.\n"
+        )
+    else:
+        ctx += (
+            "gf — счёт ЭТОЙ команды, ga — счёт соперника.\n"
+        )
+    lines = [f"[{i}] {f[:380]}" for i, f in enumerate(frags, 1)]
+    try:
+        out = await llm(
+            [
+                {"role": "system", "content": EX_BASE + ctx},
+                {"role": "user", "content": "\n".join(lines)},
+            ],
+            900,
+        )
+    except Exception:
+        stats["llm_fail"] += 1
+        return [], stats
+    j = jparse(out)
+    items = j.get("m") if isinstance(j, dict) else None
+    if not isinstance(items, list):
+        stats["bad_json"] += 1
+        return [], stats
+    recs = []
+    for it in items[:40]:
+        if not isinstance(it, dict):
+            stats["bad_format"] += 1
+            continue
+        r = check_record(it, frags, team, sport, today)
+        if isinstance(r, str):
+            stats[r] += 1
+        else:
+            recs.append(r)
+    return recs, stats
+def sort_recs(recs):
+    def key(r):
+        d = r["date"]
+        return (d is None, -(d.toordinal() if d else 0))
+    return sorted(recs, key=key)
+def merge_records(recs, stats=None):
+    recs = sorted(recs, key=lambda r: r["date"] is None)
+    out = []
+    for r in recs:
+        hit = None
+        for o in out:
+            if sorted((o["gf"], o["ga"])) != sorted((r["gf"], r["ga"])):
+                continue
+            if o["date"] and r["date"] and o["date"] != r["date"]:
+                continue
+            if not same_opp(o["opp"], r["opp"]):
+                continue
+            hit = o
+            break
+        if hit is None:
+            out.append(dict(r))
+        elif hit["gf"] != r["gf"]:
+            hit["bad"] = True
+            if stats is not None:
+                stats["conflict"] += 1
+    return [o for o in out if not o.get("bad")]
+def flip(r, opp_name):
+    res = {"W": "L", "L": "W"}.get(r["res"], r["res"])
+    return {
+        "gf": r["ga"], "ga": r["gf"], "res": res,
+        "opp": opp_name, "date": r["date"],
+    }
+def build_h2h(rec1, rec2, recp, T1, T2, today):
+    allr = []
+    for r in rec1:
+        if opp_is(r["opp"], T2):
+            allr.append(dict(r, opp=T2["name"]))
+    for r in rec2:
+        if opp_is(r["opp"], T1):
+            allr.append(flip(r, T2["name"]))
+    for r in recp:
+        if opp_is(r["opp"], T2):
+            allr.append(dict(r, opp=T2["name"]))
+    m = merge_records(allr)
+    lim = today - timedelta(days=H2H_DAYS)
+    m = [r for r in m if r["date"] is None or r["date"] >= lim]
+    return sort_recs(m)[:5]
+def form_of(recs, today):
+    lim = today - timedelta(days=RECENT_DAYS)
+    use = [r for r in recs if r["date"] is None or r["date"] >= lim]
+    return sort_recs(use)[:5]
+def eff_count(recs, today):
+    lim = today - timedelta(days=RECENT_DAYS)
+    dated = sum(1 for r in recs if r["date"] and r["date"] >= lim)
+    undated = sum(1 for r in recs if not r["date"])
+    return dated + (undated + 1) // 2
+def short(s, n=26):
+    s = s.strip()
+    return s if len(s) <= n else s[:n - 1] + "…"
+def fmt_d(d, today):
+    if d is None:
+        return "без даты"
+    if d.year == today.year:
+        return d.strftime("%d.%m")
+    return d.strftime("%d.%m.%Y")
+def rec_line(r, sport, today):
+    if sport in SCORED:
+        sc = f"{r['gf']}:{r['ga']}"
+    else:
+        sc = "победа" if r["res"] == "W" else "поражение"
+    return (
+        f"{ICON.get(r['res'], '•')} {fmt_d(r['date'], today)} · "
+        f"{short(r['opp'])} {sc}"
+    )
+def form_sum(form, sport):
+    w = sum(1 for r in form if r["res"] == "W")
+    dr = sum(1 for r in form if r["res"] == "D")
+    lo = sum(1 for r in form if r["res"] == "L")
+    s = f"Итого: {w}В"
+    if dr:
+        s += f" {dr}Н"
+    s += f" {lo}П"
+    if sport in UNIT:
+        gf = sum(r["gf"] for r in form)
+        ga = sum(r["ga"] for r in form)
+        s += f" · забито {gf}, пропущено {ga}"
+    return s
+def form_section(T1, T2, form1, form2, sport, today):
+    out = ["📊 ФОРМА СОПЕРНИКОВ (проверено ботом):"]
+    for icon, T, fm in (("🔷", T1, form1), ("🔶", T2, form2)):
+        out.append(f"{icon} {T['name']} (первым — счёт команды):")
+        if not fm:
+            out.append("• нет подтверждённых данных")
+        else:
+            out += [rec_line(r, sport, today) for r in fm]
+            out.append(form_sum(fm, sport))
+        out.append("")
+    return "\n".join(out).rstrip()
+def h2h_line(r, T1, T2, sport):
+    if r["date"]:
+        d = r["date"].strftime("%d.%m.%Y")
+    else:
+        d = "без даты"
+    if sport in SCORED:
+        mid = (
+            f"{short(T1['name'], 18)} {r['gf']}:{r['ga']} "
+            f"{short(T2['name'], 18)}"
+        )
+    else:
+        win = T1["name"] if r["res"] == "W" else T2["name"]
+        mid = f"победа: {short(win, 24)}"
+    return f"{ICON.get(r['res'], '•')} {d} · {mid}"
+def h2h_section(T1, T2, h2h, sport):
+    out = [f"⚔️ ОЧНЫЕ ВСТРЕЧИ (значки — для {T1['name']}):"]
+    if not h2h:
+        out.append("• в найденных данных нет")
+    else:
+        out += [h2h_line(r, T1, T2, sport) for r in h2h]
+    return "\n".join(out)
+def stat_lines(T1, T2, form1, form2, h2h, sport):
+    if sport not in UNIT:
+        return []
+    out = []
+    for T, fm in ((T1, form1), (T2, form2)):
+        n = len(fm)
+        if n >= 2:
+            gf = sum(r["gf"] for r in fm) / n
+            ga = sum(r["ga"] for r in fm) / n
+            out.append(
+                f"• {T['name']}: забито {gf:.1f}, пропущено "
+                f"{ga:.1f}, тотал матча {gf + ga:.1f} (по {n} матчам)"
+            )
+    if len(h2h) >= 2:
+        tot = sum(r["gf"] + r["ga"] for r in h2h) / len(h2h)
+        out.append(
+            f"• Встречи между ними: тотал {tot:.1f} "
+            f"(по {len(h2h)})"
+        )
+    return out
+def dbg_block(label, n_pool, raw_n, recs, stats, sport, today):
+    bad = ", ".join(
+        f"{k}×{v}" for k, v in stats.items() if not k.startswith("_")
+    )
+    head = (
+        f"{label}: в отбор {n_pool}, принято {raw_n}, "
+        f"после склейки {len(recs)}"
+    )
+    if bad:
+        head += f"; отброшено: {bad}"
+    out = [head]
+    for r in sort_recs(recs)[:6]:
+        out.append("  ✔ " + rec_line(r, sport, today))
+    return "\n".join(out)
 # ---------------------------------------------------------------
 # Источники
 # ---------------------------------------------------------------
@@ -946,7 +1267,7 @@ def dedupe(frags, limit):
         k = re.sub(r"\W+", "", f.lower())[:70]
         if k and k not in seen:
             seen.add(k)
-            out.append(f[:350])
+            out.append(f[:450])
         if len(out) >= limit:
             break
     return out
@@ -1026,6 +1347,26 @@ async def gather_pair(t1, t2, league):
         if both_in_text(f, t1["vars"], t2["vars"])
     ]
     return dedupe(keep, 20)
+async def guess_sport(n1, n2):
+    res = await asyncio.gather(
+        s_serper(f"{n1} {n2} матч", "ru", "ru"),
+        s_serper(f"{n1} vs {n2}", "us", "en"),
+        return_exceptions=True,
+    )
+    good = []
+    for r in res:
+        if isinstance(r, list):
+            good += [
+                f for f in r if rel(f, [n1]) and rel(f, [n2])
+            ]
+    top = sport_hits(good).most_common(2)
+    if not top:
+        return ""
+    first = top[0][1]
+    second = top[1][1] if len(top) > 1 else 0
+    if first >= 2 and first >= 2 * second:
+        return top[0][0]
+    return ""
 def pick_date(frags, today, need=2):
     c = Counter()
     last = today + timedelta(days=MAX_DAYS_AHEAD)
@@ -1162,45 +1503,36 @@ async def english_names(t1, t2, sport):
     return g("en1"), g("alt1"), g("en2"), g("alt2"), g("league")
 SYS_ANALYST = (
     "Ты спортивный аналитик. Пиши по-русски, коротко, по делу.\n"
+    "Тебе даны РЕЗУЛЬТАТЫ и СТАТИСТИКА, проверенные ботом, "
+    "и НОВОСТИ.\n"
     "ЖЁСТКИЕ ПРАВИЛА:\n"
-    "1) Используй ТОЛЬКО факты из блоков ДАННЫЕ и СТАТИСТИКА. "
-    "Не выдумывай счета, фамилии, травмы, даты, коэффициенты.\n"
-    "2) Если по пункту фактов нет, пиши: нет подтверждённых данных.\n"
-    "3) Каждую команду называй её русским названием из запроса. "
-    "Английские названия в данных относятся к этой же команде.\n"
-    "4) Перед фактом стоит дата в скобках. Свежие результаты важнее "
-    "старых. Факты с пометкой «дата не указана» подавай осторожно.\n"
-    "5) ВСЕГДА давай конкретный вероятный исход в строке «Основная "
-    "ставка»: победа одной из команд, двойной шанс, фора или тотал. "
-    "Выбери исход, за который есть больше подтверждённых фактов, "
-    "даже если перевес небольшой. Слова «пропустить матч» пиши "
-    "только если по данным нет вообще никакого перевеса.\n"
-    "6) Если данных мало, выбирай осторожные рынки (двойной шанс, "
-    "фора с плюсом, тотал) и честно пиши в обосновании, на чём "
-    "держится вывод и чего не хватает.\n"
-    "7) Тотал предлагай только на основе блока СТАТИСТИКА или "
-    "найденных счетов.\n"
-    "8) Не называй коэффициенты букмекеров, если их нет в данных.\n"
-    "9) Не пиши разницу очков или мячей и суммарные цифры за всю "
-    "историю встреч. Не пиши место в таблице и число матчей сезона, "
-    "если во фрагменте не сказано прямо про эту команду и сезон.\n"
-    "10) Если факты противоречат друг другу, напиши: данные "
-    "противоречивы, и не строй на них вывод.\n"
-    "11) Основная ставка должна следовать из обоснования.\n"
-    "12) Не пиши строку про уверенность, её добавит система.\n"
-    "13) Не используй символы ** и #. Пиши обычным текстом.\n"
-    "14) Не добавляй вступлений и заключений.\n"
+    "1) Используй ТОЛЬКО эти блоки. Не выдумывай счета, фамилии, "
+    "травмы, даты, место в таблице, коэффициенты.\n"
+    "2) Цифры бери только из блоков. Свои суммы и средние "
+    "не считай.\n"
+    "3) Блоки ФОРМА и ОЧНЫЕ ВСТРЕЧИ не пиши, их добавит система.\n"
+    "4) СОСТАВЫ И КАДРЫ: только из блока НОВОСТИ, с пометкой, "
+    "если дата неизвестна. Нет новостей: нет подтверждённых "
+    "данных.\n"
+    "5) ВСЕГДА давай конкретную основную ставку: победа, двойной "
+    "шанс, фора или тотал. Слова «пропустить матч» пиши только "
+    "если по данным нет вообще никакого перевеса.\n"
+    "6) Победу одной команды называй, только если по РЕЗУЛЬТАТАМ у "
+    "неё явно лучше форма и полнота данных не «низкая». Иначе "
+    "выбирай осторожный рынок: двойной шанс, фора с плюсом, тотал.\n"
+    "7) Тотал предлагай только по строкам СТАТИСТИКА, линию ставь "
+    "рядом со средним значением.\n"
+    "8) Если данных по одной из команд нет, прямо напиши это в "
+    "обосновании.\n"
+    "9) Не упоминай коэффициенты букмекеров.\n"
+    "10) Основная ставка должна следовать из обоснования.\n"
+    "11) Не пиши строку про уверенность, её добавит система.\n"
+    "12) Не используй символы ** и #. Без вступлений и заключений.\n"
     "Формат ответа строго такой:\n"
-    "📊 ФОРМА СОПЕРНИКОВ:\n"
-    "🔷 <команда 1>: ...\n"
-    "🔶 <команда 2>: ...\n\n"
-    "⚔️ ОЧНЫЕ ВСТРЕЧИ (H2H):\n"
-    "• ...\n\n"
     "📋 СОСТАВЫ И КАДРЫ:\n"
     "• ...\n\n"
     "⚠️ КЛЮЧЕВЫЕ ФАКТОРЫ:\n"
-    "• ...\n\n"
-    f"{LINE}\n"
+    "• ... (2-4 пункта, каждый опирается на цифры из блоков)\n\n"
     "🎯 ПРОГНОЗ ЭКСПЕРТА:\n"
     "✅ Основная ставка: ...\n"
     "🔥 Альтернатива / Тотал: ...\n"
@@ -1215,8 +1547,8 @@ def block(frags, today):
         tag = f"[{fmt_date(max(ds))}]" if ds else "[дата не указана]"
         out.append(f"- {tag} {f}")
     return "\n".join(out)
-async def generate_analysis(t1, t2, f1, f2, fp, sport, level,
-                            mdate_s, stat, today):
+async def generate_analysis(t1, t2, sections, stat, news1, news2,
+                            sport, level, mdate_s, today):
     user = (
         f"МАТЧ: {t1['name']} — {t2['name']}\n"
         f"ВИД СПОРТА: {SPORTS[sport][1]}\n"
@@ -1228,19 +1560,16 @@ async def generate_analysis(t1, t2, f1, f2, fp, sport, level,
             "ВАЖНО: данных мало. Выбери осторожный исход и честно "
             "напиши, что вывод слабый.\n"
         )
-    user += (
-        f"\nДАННЫЕ ПО КОМАНДЕ 1 ({t1['name']}):\n"
-        f"{block(f1, today)}\n"
-        f"\nДАННЫЕ ПО КОМАНДЕ 2 ({t2['name']}):\n"
-        f"{block(f2, today)}\n"
-        f"\nДАННЫЕ О ВСТРЕЧАХ ОБЕИХ КОМАНД (H2H):\n"
-        f"{block(fp, today)}\n"
-    )
+    user += "\nРЕЗУЛЬТАТЫ (проверены ботом):\n" + sections + "\n"
     if stat:
         user += (
-            "\nСТАТИСТИКА (посчитана ботом по найденным счетам):\n"
+            "\nСТАТИСТИКА (посчитана ботом):\n"
             + "\n".join(stat) + "\n"
         )
+    user += (
+        f"\nНОВОСТИ ПО {t1['name']}:\n{block(news1, today)}\n"
+        f"\nНОВОСТИ ПО {t2['name']}:\n{block(news2, today)}\n"
+    )
     body = await llm(
         [
             {"role": "system", "content": SYS_ANALYST},
@@ -1249,8 +1578,8 @@ async def generate_analysis(t1, t2, f1, f2, fp, sport, level,
         1400,
     )
     body = strip_md(body)
-    body = strip_diff(body)
     body = add_confidence(body, level)
+    body = put_line(body)
     return body.strip()
 # ---------------------------------------------------------------
 # Фильтр текста и ссылки
@@ -1394,7 +1723,7 @@ async def parse_bookmaker_link(url, today):
 # ---------------------------------------------------------------
 # Основной конвейер
 # ---------------------------------------------------------------
-async def process_request(text, hint, uid):
+async def process_request(text, hint, uid, confirmed=False):
     now = datetime.now(MSK)
     today = now.date()
     text = (text or "").strip()
@@ -1441,9 +1770,17 @@ async def process_request(text, hint, uid):
     if st == "UNSUPPORTED":
         return MSG_UNSUPPORTED, False
     n1, n2, sport = ident["t1"], ident["t2"], ident["sport"]
+    guessed = False
     if not hint and (ident.get("amb") or not sport):
-        PENDING[uid] = {"text": text, "suggest": ""}
-        return ASK, False
+        g = await guess_sport(n1, n2)
+        if g:
+            sport, guessed = g, True
+            log.info("sport guessed by search: %s", g)
+        else:
+            PENDING[uid] = {
+                "text": text, "suggest": "", "chosen": "",
+            }
+            return ASK, False
     if fixed_date:
         if fixed_date < today:
             return (
@@ -1488,43 +1825,65 @@ async def process_request(text, hint, uid):
         gather_team(T2, league, sport),
         gather_pair(T1, T2, league),
     )
-    if not hint:
+    if not confirmed:
         hits = sport_hits(fp_raw)
         others = [(n, k) for k, n in hits.items() if k != sport]
-        if hits.get(sport, 0) == 0 and others:
+        need = 2 if hint else 1
+        if (
+            hits.get(sport, 0) == 0 and others
+            and max(others)[0] >= need
+        ):
             top = max(others)[1]
-            log.info("sport conflict: guessed %s, data says %s",
+            log.info("sport conflict: have %s, data says %s",
                      sport, top)
-            PENDING[uid] = {"text": text, "suggest": top}
+            PENDING[uid] = {
+                "text": text, "suggest": top, "chosen": hint,
+            }
             return ASK, False
     fp_all = [f for f in fp_raw if sport_ok(f, sport)]
-    f1 = team_pool(f1_all, sport, today)[:8]
-    f2 = team_pool(f2_all, sport, today)[:8]
-    res_pair = [
-        f for f in fp_all
-        if has_result(f) and not is_tip(f)
-        and not NOT_REAL_RE.search(f)
-        and not offseason(f, sport, today)
-    ]
-    fp_res = unique_matches(res_pair, sport, today)[:6]
-    fp_other = [
-        f for f in fp_all
-        if not has_result(f) and not is_tip(f)
-    ][:3]
-    fp = fp_res + fp_other
+    p1 = pool_for(f1_all, sport, today)
+    p2 = pool_for(f2_all, sport, today)
+    pp = pool_for(fp_all, sport, today)
+    (x1, s1), (x2, s2), (xp, sp0) = await asyncio.gather(
+        extract_records(p1, T1, None, sport, today),
+        extract_records(p2, T2, None, sport, today),
+        extract_records(pp, T1, T2, sport, today),
+    )
     LAST.update(
         title=f"{n1} — {n2}", sport=sport,
         t1=f1_all, t2=f2_all, pair=fp_all,
     )
-    r1, r2 = len(f1), len(f2)
-    rp = len(fp_res)
+    if (
+        (s1["llm_fail"] or not p1)
+        and (s2["llm_fail"] or not p2)
+        and (sp0["llm_fail"] or not pp)
+        and (s1["llm_fail"] or s2["llm_fail"] or sp0["llm_fail"])
+    ):
+        return MSG_AI_DOWN, False
+    rec1 = merge_records(x1, s1)
+    rec2 = merge_records(x2, s2)
+    recp = merge_records(xp, sp0)
+    h2h = build_h2h(rec1, rec2, recp, T1, T2, today)
+    form1 = form_of(rec1, today)
+    form2 = form_of(rec2, today)
+    c1 = eff_count(rec1, today)
+    c2 = eff_count(rec2, today)
+    LAST["dbg"] = "\n".join([
+        dbg_block(T1["name"], len(p1), len(x1), rec1, s1,
+                  sport, today),
+        dbg_block(T2["name"], len(p2), len(x2), rec2, s2,
+                  sport, today),
+        dbg_block("Пара", len(pp), len(xp), recp, sp0,
+                  sport, today),
+        f"Очные встречи после сверки: {len(h2h)}",
+    ])
     log.info(
-        "data matches t1=%d/%d t2=%d/%d pair=%d/%d "
-        "[разные матчи/всего фрагментов]",
-        r1, len(f1_all), r2, len(f2_all), rp, len(fp_all),
+        "records t1=%d t2=%d h2h=%d (eff %d/%d) pool %d/%d/%d",
+        len(rec1), len(rec2), len(h2h), c1, c2,
+        len(p1), len(p2), len(pp),
     )
-    level = data_level(r1, r2, rp)
-    admin_tip = "\n\n👑 /frags — что нашёл поиск"
+    level = data_level(c1, c2, len(h2h))
+    admin_tip = "\n\n👑 /frags — что принял бот"
     if level == "none":
         msg = MSG_NO_DATA
         if is_admin(uid):
@@ -1532,13 +1891,13 @@ async def process_request(text, hint, uid):
         return msg, False
     if level == "нет данных по команде":
         miss = ", ".join(
-            n for n, r in ((T1["name"], r1), (T2["name"], r2))
+            n for n, r in ((T1["name"], c1), (T2["name"], c2))
             if r == 0
         )
         msg = (
-            f"📭 Не нашёл свежих результатов матчей: «{miss}». "
-            "Анализ был бы однобоким.\nПопробуйте написать полное "
-            "название клуба.\nЗапрос не списан."
+            f"📭 Не нашёл проверенных свежих результатов матчей: "
+            f"«{miss}». Анализ был бы однобоким.\nПопробуйте "
+            "написать полное название клуба.\nЗапрос не списан."
         )
         if is_admin(uid):
             msg += admin_tip
@@ -1562,10 +1921,17 @@ async def process_request(text, hint, uid):
                 False,
             )
     mdate_s = fmt_date(fixed_date) if fixed_date else "по линии БК"
-    stat = stat_lines(T1, T2, f1, f2, fp_res, sport, today)
+    stat = stat_lines(T1, T2, form1, form2, h2h, sport)
+    sections = (
+        form_section(T1, T2, form1, form2, sport, today)
+        + "\n\n" + h2h_section(T1, T2, h2h, sport)
+    )
+    news1 = news_of(f1_all, today)
+    news2 = news_of(f2_all, today)
     try:
         body = await generate_analysis(
-            T1, T2, f1, f2, fp, sport, level, mdate_s, stat, today
+            T1, T2, sections, stat, news1, news2,
+            sport, level, mdate_s, today,
         )
     except Exception:
         log.exception("generate_analysis failed")
@@ -1595,23 +1961,31 @@ async def process_request(text, hint, uid):
             "прогноз."
         )
     icon, sport_ru = SPORTS[sport]
-    auto = "" if hint else " (определена автоматически)"
+    if hint:
+        auto = ""
+    elif guessed:
+        auto = " (определена по данным поиска)"
+    else:
+        auto = " (определена автоматически)"
     head = [
         f"🏆 МАТЧ: {n1} — {n2}",
         f"📅 Дата: {mdate_s}",
         tags.get(dtag, ""),
         tline,
         f"{icon} Дисциплина: {sport_ru}{auto}",
-        f"📡 Полнота данных: {level} (разных матчей: {r1} и {r2})",
+        f"📡 Полнота данных: {level} (матчей: {c1} и {c2}, "
+        f"личных встреч: {len(h2h)})",
         lowwarn,
         warn,
     ]
     if stat:
-        head.append("📈 Темп (посчитано ботом):")
+        head.append("📈 Цифры (посчитаны ботом):")
         head += stat
     head.append(LINE)
     header = "\n".join(x for x in head if x)
-    full = f"{header}\n\n{body}\n{LINE}\n{DISCLAIMER}"
+    full = (
+        f"{header}\n\n{sections}\n\n{body}\n{LINE}\n{DISCLAIMER}"
+    )
     set_cache(key, full, today_s)
     save_forecast(uid, f"{n1} — {n2}", mdate_s, full, level)
     return full, True
@@ -1649,7 +2023,7 @@ async def send_long(m, text):
                 chunk = chunk[:cut]
         await m.answer(chunk)
         text = text[len(chunk):].lstrip("\n")
-async def run_request(msg, uid, text, hint):
+async def run_request(msg, uid, text, hint, confirmed=False):
     if uid in BUSY:
         await msg.answer("⏳ Предыдущий запрос ещё обрабатывается.")
         return
@@ -1658,7 +2032,7 @@ async def run_request(msg, uid, text, hint):
     out, charged = "", False
     try:
         out, charged = await asyncio.wait_for(
-            process_request(text, hint, uid), 150
+            process_request(text, hint, uid, confirmed), 170
         )
     except Exception:
         log.exception("process_request crashed")
@@ -1671,8 +2045,16 @@ async def run_request(msg, uid, text, hint):
     except Exception:
         pass
     if out == ASK:
-        sg = PENDING.get(uid, {}).get("suggest")
-        if sg:
+        p = PENDING.get(uid, {})
+        sg = p.get("suggest")
+        ch = p.get("chosen")
+        if sg and ch in SPORTS:
+            head = (
+                f"🤔 Вы выбрали {SPORTS[ch][0]} {SPORTS[ch][1]}, "
+                f"но по найденным данным это похоже на "
+                f"{SPORTS[sg][0]} {SPORTS[sg][1]}."
+            )
+        elif sg:
             head = (
                 f"🤔 По найденным данным это похоже на "
                 f"{SPORTS[sg][0]} {SPORTS[sg][1]}."
@@ -1801,6 +2183,8 @@ async def cmd_frags(m: types.Message):
         return
     sport = LAST["sport"]
     out = [f"🔬 Последний поиск: {LAST['title']} ({sport})"]
+    if LAST.get("dbg"):
+        out.append("\n🧮 Что принял бот:\n" + LAST["dbg"])
     labels = (
         ("t1", "Команда 1"), ("t2", "Команда 2"), ("pair", "Пара"),
     )
@@ -2025,7 +2409,7 @@ async def cb_sport(c: types.CallbackQuery):
         await c.answer("Запрос устарел, отправьте матч заново")
         return
     await c.answer()
-    await run_request(c.message, uid, p["text"], key)
+    await run_request(c.message, uid, p["text"], key, True)
 @dp.message(F.text.in_(list(SPORT_BTNS)))
 async def btn_sport(m: types.Message):
     uid = m.from_user.id
